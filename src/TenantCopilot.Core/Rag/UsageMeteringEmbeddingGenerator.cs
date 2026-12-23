@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
+using TenantCopilot.Core.Observability;
 using TenantCopilot.Core.Options;
 
 namespace TenantCopilot.Core.Rag;
@@ -67,6 +68,15 @@ public sealed class UsageMeteringEmbeddingGenerator
             UsedFallback: false);
 
         _usageTracker.Record(record);
+        TenantCopilotTelemetry.RecordAiCall(
+            record.TenantId,
+            record.Provider,
+            record.ModelId,
+            record.InputTokens,
+            record.OutputTokens,
+            record.LatencyMs,
+            record.EstimatedCostUsd,
+            record.UsedFallback);
 
         _logger.LogInformation(
             "Embedding call metered | Tenant={TenantId} Provider={Provider} Model={ModelId} Inputs={InputCount} Tokens={TotalTokens} LatencyMs={LatencyMs} CostUsd={CostUsd}",

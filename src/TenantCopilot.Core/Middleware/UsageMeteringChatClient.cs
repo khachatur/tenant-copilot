@@ -4,6 +4,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TenantCopilot.Core.Models;
+using TenantCopilot.Core.Observability;
 using TenantCopilot.Core.Options;
 
 namespace TenantCopilot.Core.Middleware;
@@ -150,6 +151,25 @@ public sealed class UsageMeteringChatClient : DelegatingChatClient
             UsedFallback: usedFallback);
 
         _usageTracker.Record(record);
+        TenantCopilotTelemetry.RecordAiCall(
+            record.TenantId,
+            record.Provider,
+            record.ModelId,
+            record.InputTokens,
+            record.OutputTokens,
+            record.LatencyMs,
+            record.EstimatedCostUsd,
+            record.UsedFallback);
+
+        var activity = Activity.Current;
+        if (activity is not null)
+        {
+            activity.SetTag("tenant.id", record.TenantId);
+            activity.SetTag("gen_ai.system", record.Provider);
+            activity.SetTag("gen_ai.request.model", record.ModelId);
+            activity.SetTag("gen_ai.usage.input_tokens", record.InputTokens);
+            activity.SetTag("gen_ai.usage.output_tokens", record.OutputTokens);
+        }
 
         _logger.LogInformation(
             "AI call metered | Tenant={TenantId} Provider={Provider} Model={ModelId} Tokens={TotalTokens} (in={InputTokens}, out={OutputTokens}) LatencyMs={LatencyMs} CostUsd={CostUsd} Fallback={UsedFallback}",

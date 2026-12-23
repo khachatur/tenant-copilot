@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using OllamaSharp;
 using OpenAI;
 using TenantCopilot.Core.Agents;
+using TenantCopilot.Core.Guardrails;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
 using TenantCopilot.Core.Options;
@@ -24,6 +25,9 @@ public static class DependencyInjection
     public static IServiceCollection AddTenantCopilotAi(this IServiceCollection services, IConfiguration configuration)
     {
         services.Configure<AiProviderOptions>(configuration.GetSection(AiProviderOptions.SectionName));
+        services.Configure<GuardrailOptions>(configuration.GetSection(GuardrailOptions.SectionName));
+        services.Configure<ObservabilityOptions>(configuration.GetSection(ObservabilityOptions.SectionName));
+        services.AddSingleton<IPromptInjectionGuard, PromptInjectionGuard>();
         services.AddSingleton<ITenantContextAccessor, TenantContextAccessor>();
         services.AddSingleton<IUsageTracker, InMemoryUsageTracker>();
 

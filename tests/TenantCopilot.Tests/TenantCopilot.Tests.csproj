@@ -25,4 +25,10 @@
     <ProjectReference Include="..\..\src\TenantCopilot.McpServer\TenantCopilot.McpServer.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="Evals\golden-dataset.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
 </Project>

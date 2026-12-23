@@ -132,7 +132,7 @@ public sealed partial class DemoChatClient : IChatClient
                 NeedsHumanReview = false
             };
         }
-        else if (lower.Contains("outage") || lower.Contains("down") || lower.Contains("500") || lower.Contains("timeout"))
+        else if (lower.Contains("outage") || lower.Contains("down") || Http500Regex().IsMatch(userText) || lower.Contains("timeout"))
         {
             result = new TicketTriageResult
             {
@@ -454,4 +454,7 @@ public sealed partial class DemoChatClient : IChatClient
 
     [GeneratedRegex(@"\$\s*([\d,]+(?:\.\d{1,2})?)")]
     private static partial Regex DollarAmountRegex();
+
+    [GeneratedRegex(@"(?<![\d,$€£])\b500\b")]
+    private static partial Regex Http500Regex();
 }

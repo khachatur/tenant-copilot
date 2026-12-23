@@ -1,10 +1,16 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+using OpenTelemetry.Logs;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using TenantCopilot.Core;
 using TenantCopilot.Core.Agents;
+using TenantCopilot.Core.Guardrails;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
+using TenantCopilot.Core.Observability;
 using TenantCopilot.Core.Options;
 using TenantCopilot.Core.Rag;
 using TenantCopilot.Core.Services;
@@ -15,6 +21,59 @@ builder.Services.AddOpenApi();
 builder.Services.AddTenantCopilotAi(builder.Configuration);
 builder.Services.AddTenantCopilotRag(builder.Configuration);
 builder.Services.AddTenantCopilotAgents(builder.Configuration);
+
+var observability = builder.Configuration
+    .GetSection(ObservabilityOptions.SectionName)
+    .Get<ObservabilityOptions>() ?? new ObservabilityOptions();
+
+if (observability.Enabled)
+{
+    var serviceName = string.IsNullOrWhiteSpace(observability.ServiceName)
+        ? "TenantCopilot.Api"
+        : observability.ServiceName;
+
+    Uri? otlpUri = !string.IsNullOrWhiteSpace(observability.OtlpEndpoint) &&
+                   Uri.TryCreate(observability.OtlpEndpoint, UriKind.Absolute, out var parsedUri)
+        ? parsedUri
+        : null;
+
+    builder.Services.AddOpenTelemetry()
+        .ConfigureResource(resource => resource.AddService(serviceName))
+        .WithTracing(tracing =>
+        {
+            tracing
+                .AddAspNetCoreInstrumentation()
+                .AddHttpClientInstrumentation()
+                .AddSource(TenantCopilotTelemetry.ActivitySourceName);
+
+            if (otlpUri is not null)
+            {
+                tracing.AddOtlpExporter(opt => opt.Endpoint = otlpUri);
+            }
+        })
+        .WithMetrics(metrics =>
+        {
+            metrics
+                .AddAspNetCoreInstrumentation()
+                .AddHttpClientInstrumentation()
+                .AddMeter(TenantCopilotTelemetry.MeterName);
+
+            if (otlpUri is not null)
+            {
+                metrics.AddOtlpExporter(opt => opt.Endpoint = otlpUri);
+            }
+        });
+
+    builder.Logging.AddOpenTelemetry(logging =>
+    {
+        logging.IncludeScopes = true;
+        logging.IncludeFormattedMessage = true;
+        if (otlpUri is not null)
+        {
+            logging.AddOtlpExporter(opt => opt.Endpoint = otlpUri);
+        }
+    });
+}
 
 var app = builder.Build();
 
@@ -58,11 +117,15 @@ app.Use(async (context, next) =>
 app.MapGet("/health", (
     IOptions<AiProviderOptions> aiOptions,
     IOptions<RagOptions> ragOptions,
-    IOptions<AgentOptions> agentOptions) =>
+    IOptions<AgentOptions> agentOptions,
+    IOptions<GuardrailOptions> guardrailOptions,
+    IOptions<ObservabilityOptions> observabilityOptions) =>
 {
     var opts = aiOptions.Value;
     var rag = ragOptions.Value;
     var agent = agentOptions.Value;
+    var guardrails = guardrailOptions.Value;
+    var obs = observabilityOptions.Value;
     return Results.Ok(new
     {
         status = "healthy",
@@ -76,7 +139,10 @@ app.MapGet("/health", (
         embeddingProvider = rag.Embeddings.Provider,
         embeddingModel = rag.Embeddings.Model,
         agentMaxIterations = agent.MaxToolIterations,
-        hitlRefundThresholdUsd = agent.HitlRefundThresholdUsd
+        hitlRefundThresholdUsd = agent.HitlRefundThresholdUsd,
+        guardrailsEnabled = guardrails.Enabled,
+        observabilityEnabled = obs.Enabled,
+        activitySource = TenantCopilotTelemetry.ActivitySourceName
     });
 });
 
@@ -452,6 +518,22 @@ app.MapGet("/api/agent/api-keys", (
     }
 
     return Results.Ok(operationsStore.ListApiKeys(tenant!.TenantId));
+});
+
+app.MapPost("/api/guardrails/inspect", (
+    GuardrailInspectRequest request,
+    IPromptInjectionGuard promptGuard) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Text))
+    {
+        return Results.BadRequest(new { error = "Text is required." });
+    }
+
+    var assessment = string.Equals(request.Mode, "chunk", StringComparison.OrdinalIgnoreCase)
+        ? promptGuard.SanitizeRetrievedChunk(request.Text)
+        : promptGuard.AssessUserInput(request.Text);
+
+    return Results.Ok(assessment);
 });
 
 app.MapGet("/api/usage/{tenantId}", (string tenantId, IUsageTracker usageTracker) =>

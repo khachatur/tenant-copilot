@@ -1,188 +1,187 @@
 # TenantCopilot — Multi-Tenant B2B AI SaaS Starter (.NET 10)
 
-A production-oriented `.NET 10` AI engineering starter built as both a **Senior .NET AI Engineer portfolio showcase** and the reusable technical foundation for a **multi-tenant B2B AI SaaS**.
+[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
+[![Microsoft.Extensions.AI](https://img.shields.io/badge/Microsoft.Extensions.AI-11.1-0078D4)](https://learn.microsoft.com/en-us/dotnet/ai/microsoft-extensions-ai)
+[![Qdrant](https://img.shields.io/badge/Vector%20DB-Qdrant-DC244C)](https://qdrant.tech/)
+[![MCP](https://img.shields.io/badge/MCP%20C%23%20SDK-2.5.0-000000)](https://modelcontextprotocol.io/)
+[![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Aspire%20Dashboard-F5A800)](https://opentelemetry.io/)
 
-## Architecture (Day 1–4)
+A **production-oriented `.NET 10` AI engineering starter** built as both a **Senior .NET AI Engineer portfolio showcase** and a reusable technical foundation for a **multi-tenant B2B AI SaaS**.
 
-```text
-HTTP Request (X-Tenant-Id / X-User-Id / X-User-Roles)
-    │
-    ▼
-Tenant Context Middleware (AsyncLocal<TenantContext>)
-    │
-    ├─ Day 1: TriageService / ChatStreamService
-    │    ├─ Versioned Prompts (PromptRegistry) + <user_input> delimiter
-    │    ├─ Structured Output: GetResponseAsync<TicketTriageResult>
-    │    └─ Deterministic Post-LLM Guardrails (confidence, Critical, Security escalation)
-    │
-    ├─ Day 2–3: RagService (Multi-Tenant Hybrid RAG + RBAC)
-    │    ├─ MarkdownAwareTextChunker (headings, overlap, deterministic point IDs)
-    │    ├─ Document Fingerprinting (SHA-256 skip unchanged re-embeddings -> cost optimization)
-    │    ├─ RBAC Write/Delete Protection (403 Forbidden for unauthorized roles in same tenant)
-    │    ├─ Batch & File Upload Ingestion (.md/.txt/.json/.csv, per-item error isolation)
-    │    ├─ IEmbeddingGenerator Pipeline (UsageMeteringEmbeddingGenerator -> Mock | Gemini | OpenAI | Ollama)
-    │    ├─ IVectorStore (InMemory | Qdrant HTTP REST API)
-    │    │    └─ Mandatory Pre-Filters: tenant_id + fail-closed allowed_roles (+ tags/document_id/sourcePrefix)
-    │    ├─ Parallel Dense (Cosine) + Lexical (Okapi BM25) Retrieval
-    │    ├─ Weighted Reciprocal Rank Fusion (RRF) + Context-Window Budget Packing
-    │    ├─ Deterministic Zero-Context Fast Path (0 LLM calls when unauthorized/no match)
-    │    └─ Standard & Streaming (SSE) Grounded Generation with Verified [n] Citations
-    │
-    ├─ Day 4: SupportAgentService (Tool Calling + Deterministic Validation + HITL)
-    │    ├─ Bounded Multi-Step Tool Loop (MaxToolIterations, MaxToolCallsPerTurn)
-    │    ├─ AIFunctionFactory Tool Catalog (no tenantId exposed to LLM!)
-    │    ├─ Deterministic RBAC & Argument Validation BEFORE every side effect
-    │    ├─ Human-in-the-Loop Approval Store (high-value refunds >= $500, API key revocation)
-    │    └─ Atomic Per-Entity Locking & Optional Four-Eyes Policy
-    │
-    └─ Day 5: TenantCopilot.McpServer (Official ModelContextProtocol C# SDK, stdio)
-         ├─ 8 MCP Tools (RAG, Invoices, Refunds, Key Revocation, Approvals, Usage)
-         ├─ 3 MCP Resources (tenantcopilot://tenant/profile|documents|approvals/pending)
-         ├─ 2 MCP Prompts (triage_support_ticket, investigate_refund_request)
-         └─ Server-Pinned Tenant/RBAC Identity + Logs Routed Strictly to stderr
-    │
-    ▼
-Microsoft.Extensions.AI Pipeline (ChatClientBuilder)
-  ├─ Logging Middleware (UseLogging)
-  ├─ UsageMeteringChatClient (tokens, USD cost, latency per tenant)
-  ├─ FailoverChatClient (per-call timeout + transparent fallback)
-  └─ Provider Adapter: Mock | Gemini (OpenAI-compat) | OpenAI | Ollama
+Every workflow demonstrates the core production principle: **probabilistic LLM reasoning wrapped inside deterministic C# contracts, tenant/RBAC security boundaries, Human-in-the-Loop (HITL) controls, automated evals, and full OpenTelemetry observability**.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph Clients["Clients & AI Hosts"]
+        HTTP["REST / SSE Client\n(X-Tenant-Id / X-User-Id / X-User-Roles)"]
+        MCPHOST["Claude Desktop / Cursor / IDE\n(MCP stdio JSON-RPC)"]
+    end
+
+    subgraph Api["TenantCopilot.Api (.NET 10 Minimal API)"]
+        MW["Tenant Context Middleware\n(AsyncLocal<TenantContext>)"]
+        TRIAGE["TriageService\n(Structured Output + Guardrails)"]
+        RAG["RagService\n(Hybrid RAG + RRF + Citations)"]
+        AGENT["SupportAgentService\n(Bounded Tool Loop + HITL)"]
+    end
+
+    subgraph Mcp["TenantCopilot.McpServer (Official C# SDK)"]
+        MCPSRV["8 Tools • 3 Resources • 2 Prompts\n(Server-Pinned Identity, Logs -> stderr)"]
+    end
+
+    subgraph Safety["Safety, Security & Evaluation Layer"]
+        GUARD["PromptInjectionGuard\n(Input Block • Chunk Sanitize • Output Redact)"]
+        RBAC["Fail-Closed Multi-Tenant RBAC\n(Read • Overwrite • Delete • Approve)"]
+        HITL["HITL Approval Store\n(Atomic Transitions • Four-Eyes Policy)"]
+    end
+
+    subgraph AI["Microsoft.Extensions.AI Pipeline"]
+        PIPE["UseLogging -> UsageMeteringChatClient -> FailoverChatClient"]
+        PROV["Mock | Gemini (OpenAI-compat) | OpenAI | Ollama"]
+        EMB["UsageMeteringEmbeddingGenerator\n(Mock Hash | Gemini | OpenAI | Ollama)"]
+    end
+
+    subgraph Data["Storage & Observability"]
+        VEC["InMemory / Qdrant Vector Store\n(Cosine + Okapi BM25 + Payload Indexes)"]
+        OTEL["OpenTelemetry (ActivitySource + Meter)\n-> Aspire Dashboard (OTLP)"]
+    end
+
+    HTTP --> MW
+    MW --> TRIAGE & RAG & AGENT
+    MCPHOST --> MCPSRV
+    MCPSRV --> RAG & AGENT & HITL
+    TRIAGE & RAG & AGENT --> GUARD
+    RAG --> RBAC --> VEC
+    RAG --> EMB --> VEC
+    AGENT --> RBAC & HITL
+    TRIAGE & RAG & AGENT --> PIPE --> PROV
+    PIPE & EMB & GUARD & AGENT --> OTEL
 ```
+
+---
+
+## Security & Governance Invariants
+
+| Invariant | How It Is Enforced |
+| --- | --- |
+| **Strict Tenant Isolation** | `tenantId` is NEVER accepted from LLM tool arguments or request bodies; it flows strictly from server-side `ITenantContextAccessor` / `McpTenantContextScope`. |
+| **Fail-Closed RBAC** | Vector search, scroll, overwrite, delete, and HITL approvals reject empty roles and unauthorized callers (`403 Forbidden`), with cross-tenant existence hidden (`404 Not Found`). |
+| **Deterministic vs. Probabilistic Seam** | Structured triage enforces C# post-LLM rules (low confidence, `Critical`, `Security`, `GDPR`, refunds `>= $500`, prompt-injection escalation). |
+| **Defense-in-Depth Prompt Guardrails** | Direct prompt injections are blocked with **0 LLM calls**; indirect injections inside retrieved chunks are redacted line-by-line; secret token patterns are redacted in output. |
+| **Human-in-the-Loop (HITL)** | High-value refunds (`>= $500`) and API key revocations pause atomically for authorized reviewers; per-entity locks prevent double refunds or replay (`409 Conflict`). |
+| **Cost Optimization** | Content-hash document fingerprinting skips unchanged re-embeddings (`Skipped = true`); Zero-Context Fast Path skips the LLM when no authorized chunks exist. |
+
+---
 
 ## Quick Start (Zero API Key Needed)
 
-By default `appsettings.json` uses:
-- `Ai:Primary:Provider = "Mock"` (`DemoChatClient`)
-- `Rag:Embeddings:Provider = "Mock"` (`DeterministicHashEmbeddingGenerator`)
-- `Rag:VectorStore:Provider = "InMemory"` (same strict tenant + RBAC pre-filtering semantics as Qdrant)
-
-Every Day 1 and Day 2–3 endpoint works out-of-the-box:
+By default `appsettings.json` runs completely locally with zero external keys (`Mock` LLM, `Mock` feature-hashing embeddings, `InMemory` vector store with identical tenant/RBAC semantics as Qdrant):
 
 ```powershell
 dotnet run --project src/TenantCopilot.Api
 ```
 
-Then run requests from `src/TenantCopilot.Api/TenantCopilot.Api.http` or execute:
+Explore every scenario in [TenantCopilot.Api.http](src/TenantCopilot.Api/TenantCopilot.Api.http) or run the entire test & AI eval suite:
 
 ```powershell
 dotnet test
 ```
 
-## Day 2–3 RAG Endpoints
+---
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/api/rag/documents` | Ingest / update a single document (content-hash skip if unchanged, `403` on unauthorized overwrite) |
-| `POST` | `/api/rag/documents/batch` | Batch ingest with per-item error isolation and skipped-count tracking |
-| `POST` | `/api/rag/documents/upload` | Multipart file upload (`.md`, `.txt`, `.json`, `.csv`, max 2 MB) |
-| `GET` | `/api/rag/documents` | List documents visible to active tenant + roles |
-| `DELETE` | `/api/rag/documents/{documentId}` | RBAC-protected tenant-scoped delete (`403` if unauthorized, `204` otherwise) |
-| `POST` | `/api/rag/search` | Hybrid search (Cosine + BM25 + RRF) with optional `tags`, `documentId`, `sourcePrefix` filters |
-| `POST` | `/api/rag/query` | Grounded RAG answer with verified `[n]` citations |
-| `POST` | `/api/rag/query/stream` | Streaming grounded RAG over SSE (`event: metadata`, `data: {"delta":...}`, `event: done`) |
+## Automated AI Evals (`xUnit` + Golden Dataset)
 
-Sample knowledge base documents live in `samples/kb/`.
+[AiEvalSuiteTests.cs](tests/TenantCopilot.Tests/Evals/AiEvalSuiteTests.cs) runs deterministic, CI-friendly quality gates against [golden-dataset.json](tests/TenantCopilot.Tests/Evals/golden-dataset.json):
 
-## Day 4 Agent & Human-in-the-Loop Endpoints
+- **Triage Eval:** Classification accuracy and 100% escalation recall on `Security`, `Critical`, `GDPR`, high-value refund, low-confidence, and prompt-injection cases.
+- **Hybrid RAG Eval:** `Recall@K`, `Precision@K`, `MRR`, groundedness score, citation validity, hallucination detection (`$amount`, `INV-*`, `ERR_*`, `key-*`), and **zero RBAC / cross-tenant leaks**.
+- **Prompt-Injection Red-Team Eval:** 100% block rate on direct/delimiter/RBAC override attacks with 0% false positives on benign enterprise prompts.
+- **Evaluator Self-Test:** Verifies `RagEvaluators.EvaluateGroundedness` penalizes fabricated figures (`$99,000`) and out-of-range `[9]` citations.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/api/agent/run` | Run bounded multi-step tool-calling agent with deterministic RBAC & validation |
-| `GET` | `/api/agent/approvals` | List HITL approvals for the active tenant (optional `?status=Pending`) |
-| `POST` | `/api/agent/approvals/{approvalId}/approve` | RBAC-protected atomic approval execution (`403`/`404`/`409`) |
-| `POST` | `/api/agent/approvals/{approvalId}/reject` | RBAC-protected rejection with zero side effects |
-| `GET` | `/api/agent/invoices/{invoiceId}` | Fetch tenant-scoped invoice status and refund balance |
-| `GET` | `/api/agent/api-keys` | List tenant API keys (`security` or `admin` role required) |
+---
 
-## Day 5 Standalone C# MCP Server (`ModelContextProtocol` SDK)
+## OpenTelemetry + Aspire Dashboard
 
-`src/TenantCopilot.McpServer` exposes TenantCopilot's multi-tenant RAG, RBAC, and HITL engines over the official **Model Context Protocol (`stdio` JSON-RPC)** so Claude Desktop, Cursor, VS Code, or any MCP-compatible host can call them directly.
+Start the local Aspire Dashboard (traces, metrics, structured logs):
 
-- **Security:** `tenantId` and `userRoles` are **never** exposed as tool arguments. Identity is pinned server-side via `McpTenant` config or `TENANTCOPILOT_TENANT_ID` / `TENANTCOPILOT_USER_ID` / `TENANTCOPILOT_USER_ROLES`.
-- **Logging:** Console logs are routed strictly to `stderr` (`LogToStandardErrorThreshold = LogLevel.Trace`) so `stdout` stays clean JSON-RPC.
-- **Sample client config:** [claude_desktop_config.json](samples/mcp/claude_desktop_config.json)
+```powershell
+./scripts/start-observability.ps1
+```
 
-| Type | Identifier | Purpose |
-| --- | --- | --- |
-| Tool | `search_knowledge_base` | Hybrid vector + BM25 search scoped to active tenant & roles |
-| Tool | `query_knowledge_base` | Grounded answer with verified `[n]` citations |
-| Tool | `get_invoice_status` | Read tenant-scoped invoice balance and refund status |
-| Tool | `request_refund` | RBAC-gated refund (`>= $500` pauses for HITL approval) |
-| Tool | `request_api_key_revocation` | RBAC-gated API key revocation (HITL approval required) |
-| Tool | `list_pending_approvals` | List tenant-scoped HITL approvals |
-| Tool | `decide_approval` | Atomic RBAC-checked approve/reject execution |
-| Tool | `get_tenant_usage` | Token usage, latency, and estimated USD cost |
-| Resource | `tenantcopilot://tenant/profile` | Server-pinned tenant identity, roles & HITL thresholds |
-| Resource | `tenantcopilot://tenant/documents` | Authorized documents visible to active tenant + roles |
-| Resource | `tenantcopilot://tenant/approvals/pending` | Pending HITL approval queue |
-| Prompt | `triage_support_ticket` | Structured triage prompt with `<user_input>` delimiter |
-| Prompt | `investigate_refund_request` | Guided invoice + policy + HITL refund runbook prompt |
+- **Dashboard UI:** `http://localhost:18888`
+- **OTLP gRPC endpoint:** `http://localhost:4317`
 
-Run manually over `stdio`:
+Emitted `TenantCopilot.AI` signals:
+- **Spans:** `triage.classify`, `rag.query`, `rag.query.stream`, `agent.run` (with `tenant.id`, `gen_ai.*`, `guardrail.*` tags)
+- **Metrics:** `tenantcopilot.ai.calls`, `tenantcopilot.ai.tokens`, `tenantcopilot.ai.cost_usd`, `tenantcopilot.ai.latency_ms`, `tenantcopilot.rag.queries`, `tenantcopilot.agent.tool_calls`, `tenantcopilot.guardrail.blocks`
+
+---
+
+## API Surface
+
+| Domain | Method | Path | Purpose |
+| --- | --- | --- | --- |
+| **Health** | `GET` | `/health` | Active AI, RAG, Agent, Guardrail & OpenTelemetry config |
+| **Triage** | `POST` | `/api/triage` | Structured JSON triage + deterministic guardrails |
+| **Chat** | `POST` | `/api/chat/stream` | Streaming chat over Server-Sent Events (SSE) |
+| **RAG** | `POST` | `/api/rag/documents` | Ingest/update document (SHA-256 skip, `403` RBAC write check) |
+| **RAG** | `POST` | `/api/rag/documents/batch` | Batch ingest with per-item error isolation |
+| **RAG** | `POST` | `/api/rag/documents/upload` | Multipart upload (`.md`, `.txt`, `.json`, `.csv`, max 2 MB) |
+| **RAG** | `GET` | `/api/rag/documents` | List authorized documents for tenant + roles |
+| **RAG** | `DELETE` | `/api/rag/documents/{id}` | RBAC-protected tenant-scoped delete (`403` if unauthorized) |
+| **RAG** | `POST` | `/api/rag/search` | Hybrid search (Cosine + BM25 + RRF + `sourcePrefix`) |
+| **RAG** | `POST` | `/api/rag/query` | Grounded RAG answer with verified `[n]` citations |
+| **RAG** | `POST` | `/api/rag/query/stream` | Streaming RAG SSE (`metadata`, `delta`, `done`) |
+| **Agent** | `POST` | `/api/agent/run` | Bounded multi-step tool-calling agent + HITL pauses |
+| **Agent** | `GET` | `/api/agent/approvals` | Tenant-scoped HITL approval queue |
+| **Agent** | `POST` | `/api/agent/approvals/{id}/approve` | Atomic RBAC-checked execution (`403`/`404`/`409`) |
+| **Agent** | `POST` | `/api/agent/approvals/{id}/reject` | Atomic RBAC-checked rejection (zero side effects) |
+| **Agent** | `GET` | `/api/agent/invoices/{id}` | Tenant-scoped invoice status & refundable balance |
+| **Agent** | `GET` | `/api/agent/api-keys` | Tenant API keys (`security` or `admin` role required) |
+| **Guardrails** | `POST` | `/api/guardrails/inspect` | Test user input or retrieved chunk injection guard |
+| **Metering** | `GET` | `/api/usage/{tenantId}` | Token counts, latency & estimated USD cost per tenant |
+
+---
+
+## Standalone C# MCP Server (`ModelContextProtocol` 2.5.0)
+
+`src/TenantCopilot.McpServer` exposes TenantCopilot over `stdio` JSON-RPC with logs routed strictly to `stderr`:
+- **8 Tools:** `search_knowledge_base`, `query_knowledge_base`, `get_invoice_status`, `request_refund`, `request_api_key_revocation`, `list_pending_approvals`, `decide_approval`, `get_tenant_usage`
+- **3 Resources:** `tenantcopilot://tenant/profile`, `tenantcopilot://tenant/documents`, `tenantcopilot://tenant/approvals/pending`
+- **2 Prompts:** `triage_support_ticket`, `investigate_refund_request`
+- **Client Config Example:** [claude_desktop_config.json](samples/mcp/claude_desktop_config.json)
+
 ```powershell
 dotnet run --project src/TenantCopilot.McpServer
 ```
 
-## Live Qdrant Verification (Docker)
+---
 
-Once Docker Desktop is running, run:
+## Switching Providers & Live Qdrant (No Code Changes)
 
+### Live Qdrant Verification (Docker)
 ```powershell
 ./scripts/verify-qdrant.ps1
 ```
+Configure `Rag:VectorStore:Provider = "Qdrant"` (`http://localhost:6333`). On startup `QdrantVectorStore` creates the collection (`Cosine`) and payload indexes (`tenant_id`, `allowed_roles`, `document_id`, `tags`, `content`).
 
-Or manually:
+### Real LLM & Embedding Providers
+Set via `dotnet user-secrets` in `src/TenantCopilot.Api` or `appsettings.Local.json`:
+- **Gemini:** `Ai:Primary:Provider = "Gemini"`, `Model = "gemini-2.5-flash"`, `Endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/"`, `ApiKey = "..."`
+- **OpenAI:** `Ai:Primary:Provider = "OpenAI"`, `Model = "gpt-4o-mini"`, `ApiKey = "..."`
+- **Ollama:** `docker compose --profile local-llm up -d`, `Ai:Primary:Provider = "Ollama"`, `Model = "llama3.2"`, `Endpoint = "http://localhost:11434"`
+- **Embeddings:** `Rag:Embeddings:Provider` supports `Mock`, `Gemini` (`text-embedding-004`), `OpenAI` (`text-embedding-3-small`), and `Ollama` (`nomic-embed-text`).
 
-```powershell
-docker compose up -d qdrant
-$env:RUN_LIVE_QDRANT_TESTS="true"
-dotnet test --filter "FullyQualifiedName~QdrantLiveIntegrationTests"
-```
-
-To point the API at Qdrant:
-```powershell
-cd src/TenantCopilot.Api
-dotnet user-secrets set "Rag:VectorStore:Provider" "Qdrant"
-dotnet user-secrets set "Rag:VectorStore:Endpoint" "http://localhost:6333"
-dotnet user-secrets set "Rag:VectorStore:CollectionName" "tenant_copilot_chunks"
-```
-
-On first access, `QdrantVectorStore` creates the collection (`Cosine` distance) and payload indexes (`tenant_id`, `allowed_roles`, `document_id`, `tags`, `content`).
-
-### Real Embedding Providers (No Code Changes)
-- **Gemini:** `Rag:Embeddings:Provider = "Gemini"`, `Model = "text-embedding-004"`, `Endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/"`, `ApiKey = "YOUR_KEY"`
-- **OpenAI:** `Rag:Embeddings:Provider = "OpenAI"`, `Model = "text-embedding-3-small"`, `ApiKey = "YOUR_KEY"`
-- **Ollama:** `Rag:Embeddings:Provider = "Ollama"`, `Model = "nomic-embed-text"`, `Endpoint = "http://localhost:11434"`
-
-## Switching LLM Providers (No Code Changes)
-
-### Option A: Google Gemini API (free tier via AI Studio)
-```powershell
-cd src/TenantCopilot.Api
-dotnet user-secrets init
-dotnet user-secrets set "Ai:Primary:Provider" "Gemini"
-dotnet user-secrets set "Ai:Primary:Model" "gemini-2.5-flash"
-dotnet user-secrets set "Ai:Primary:Endpoint" "https://generativelanguage.googleapis.com/v1beta/openai/"
-dotnet user-secrets set "Ai:Primary:ApiKey" "YOUR_GEMINI_API_KEY"
-dotnet user-secrets set "Ai:Primary:InputCostPer1MTokens" "0.30"
-dotnet user-secrets set "Ai:Primary:OutputCostPer1MTokens" "2.50"
-```
-
-### Option B: Local Ollama (via Docker)
-```powershell
-docker compose --profile local-llm up -d
-docker exec -it tenantcopilot-ollama ollama pull llama3.2
-```
-Configure `Ai:Primary:Provider = "Ollama"`, `Ai:Primary:Model = "llama3.2"`, `Ai:Primary:Endpoint = "http://localhost:11434"`.
-
-### Optional Failover (Gemini primary → Ollama or Mock fallback)
-Set `Ai:Fallback:Provider`, `Ai:Fallback:Model`, and `Ai:Fallback:Endpoint` via `appsettings.Local.json` or `dotnet user-secrets`.
+---
 
 ## 7-Day Sprint Roadmap
 
-- [x] **Day 1:** `Microsoft.Extensions.AI` pipeline (`IChatClient`, `DelegatingChatClient` metering & failover, structured outputs, streaming SSE, deterministic guardrails, xUnit tests)
-- [x] **Day 2–3:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator` metering, markdown-aware chunking, Okapi BM25 + Cosine + weighted RRF, fail-closed tenant/role pre-filters, content-hash idempotent ingestion, RBAC write/delete protection, batch/file upload, streaming RAG SSE, live Qdrant opt-in integration suite & sample KB)
-- [x] **Day 4:** Agents, Tool Calling, deterministic policy validation & Human-in-the-Loop approval workflow
-- [x] **Day 5:** Custom C# MCP Server (`ModelContextProtocol` SDK — tools, resources, prompts over `stdio`, JSON-RPC protocol tests)
-- [ ] **Day 6:** Automated AI Evals (`xUnit` + golden dataset), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard
-- [ ] **Day 7:** Production README + Senior `.NET AI` System Design & Mock Interview
+- [x] **Day 1:** `Microsoft.Extensions.AI` pipeline (`IChatClient`, metering & failover middleware, structured outputs, SSE streaming, deterministic guardrails)
+- [x] **Day 2–3:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator`, chunking, BM25 + Cosine + RRF, idempotent fingerprinting, batch/file upload, streaming RAG SSE)
+- [x] **Day 4:** Agents, Tool Calling, deterministic policy validation & Human-in-the-Loop approvals
+- [x] **Day 5:** Standalone C# MCP Server (`ModelContextProtocol` 2.5.0 SDK — tools, resources, prompts over `stdio`)
+- [x] **Day 6:** Automated xUnit AI Eval suite (`golden-dataset.json`), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard & portfolio README
+- [ ] **Day 7:** Senior `.NET AI` System Design & Mock Interview

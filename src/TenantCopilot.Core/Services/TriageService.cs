@@ -5,8 +5,10 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TenantCopilot.Core.Guardrails;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
+using TenantCopilot.Core.Observability;
 using TenantCopilot.Core.Options;
 using TenantCopilot.Core.Prompts;
 
@@ -39,19 +41,32 @@ public sealed partial class TriageService
     private readonly IChatClient _chatClient;
     private readonly IOptions<AiProviderOptions> _options;
     private readonly ILogger<TriageService> _logger;
+    private readonly IPromptInjectionGuard _promptGuard;
 
     public TriageService(
         IChatClient chatClient,
         IOptions<AiProviderOptions> options,
-        ILogger<TriageService> logger)
+        ILogger<TriageService> logger,
+        IPromptInjectionGuard? promptGuard = null)
     {
         _chatClient = chatClient;
         _options = options;
         _logger = logger;
+        _promptGuard = promptGuard ?? new PromptInjectionGuard();
     }
 
     public async Task<TriageResponse> TriageAsync(string message, CancellationToken cancellationToken = default)
     {
+        using var activity = TenantCopilotTelemetry.ActivitySource.StartActivity("triage.classify");
+        var injectionAssessment = _promptGuard.AssessUserInput(message);
+        if (injectionAssessment.IsFlagged)
+        {
+            activity?.SetTag("guardrail.flagged", true);
+            foreach (var rule in injectionAssessment.MatchedRules)
+            {
+                TenantCopilotTelemetry.RecordGuardrailEvent("triage", "triage", injectionAssessment.Severity.ToString(), rule);
+            }
+        }
         var messages = new List<ChatMessage>
         {
             new(ChatRole.System, PromptRegistry.TriageSystemPrompt),
@@ -110,7 +125,11 @@ public sealed partial class TriageService
             ? measured
             : Math.Round(sw.Elapsed.TotalMilliseconds, 2);
 
-        var guarded = ApplyDeterministicGuardrails(parsed, message, _options.Value.LowConfidenceThreshold);
+        var guarded = ApplyDeterministicGuardrails(
+            parsed,
+            message,
+            _options.Value.LowConfidenceThreshold,
+            injectionAssessment.IsFlagged);
 
         return new TriageResponse(
             Result: guarded,
@@ -144,7 +163,8 @@ public sealed partial class TriageService
     private static TicketTriageResult ApplyDeterministicGuardrails(
         TicketTriageResult raw,
         string originalMessage,
-        double confidenceThreshold)
+        double confidenceThreshold,
+        bool injectionFlagged)
     {
         var category = NormalizeEnumValue(raw.Category, AllowedCategories, "General");
         var priority = NormalizeEnumValue(raw.Priority, AllowedPriorities, "Medium");
@@ -181,6 +201,11 @@ public sealed partial class TriageService
         if (IsHighValueRefund(originalMessage, HighValueRefundThreshold))
         {
             reasons.Add($"High-value refund request (>= ${HighValueRefundThreshold:0}) always requires human review.");
+        }
+
+        if (injectionFlagged)
+        {
+            reasons.Add("Potential prompt-injection attempt detected; forced human review.");
         }
 
         var needsHumanReview = raw.NeedsHumanReview || reasons.Count > 0;

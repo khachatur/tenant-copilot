@@ -5,8 +5,10 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TenantCopilot.Core.Agents;
+using TenantCopilot.Core.Guardrails;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
+using TenantCopilot.Core.Observability;
 using TenantCopilot.Core.Options;
 using TenantCopilot.Core.Prompts;
 using TenantCopilot.Core.Rag;
@@ -22,6 +24,8 @@ namespace TenantCopilot.Core.Services;
 /// </summary>
 public sealed class SupportAgentService
 {
+    public const string BlockedByGuardrailModel = "blocked (prompt-injection-guardrail)";
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly IChatClient _chatClient;
@@ -33,6 +37,8 @@ public sealed class SupportAgentService
     private readonly IOptions<AgentOptions> _agentOptions;
     private readonly IOptions<AiProviderOptions> _aiOptions;
     private readonly ILogger<SupportAgentService> _logger;
+    private readonly IPromptInjectionGuard _promptGuard;
+    private readonly GuardrailOptions _guardrailOptions;
 
     public SupportAgentService(
         IChatClient chatClient,
@@ -43,7 +49,9 @@ public sealed class SupportAgentService
         ITenantContextAccessor tenantAccessor,
         IOptions<AgentOptions> agentOptions,
         IOptions<AiProviderOptions> aiOptions,
-        ILogger<SupportAgentService> logger)
+        ILogger<SupportAgentService> logger,
+        IPromptInjectionGuard? promptGuard = null,
+        IOptions<GuardrailOptions>? guardrailOptions = null)
     {
         _chatClient = chatClient;
         _ragService = ragService;
@@ -54,6 +62,8 @@ public sealed class SupportAgentService
         _agentOptions = agentOptions;
         _aiOptions = aiOptions;
         _logger = logger;
+        _promptGuard = promptGuard ?? new PromptInjectionGuard();
+        _guardrailOptions = guardrailOptions?.Value ?? new GuardrailOptions();
     }
 
     public async Task<AgentRunResponse> RunAsync(
@@ -61,10 +71,46 @@ public sealed class SupportAgentService
         CancellationToken cancellationToken = default)
     {
         var tenant = RequireTenantContext();
+        using var activity = TenantCopilotTelemetry.ActivitySource.StartActivity("agent.run");
+        activity?.SetTag("tenant.id", tenant.TenantId);
         var effectiveRoles = RbacPolicy.NormalizeRoles(tenant.Roles);
         if (string.IsNullOrWhiteSpace(request.Message))
         {
             throw new ArgumentException("Message is required.", nameof(request));
+        }
+
+        if (_guardrailOptions.Enabled && _guardrailOptions.BlockOnHighRiskUserInput)
+        {
+            var assessment = _promptGuard.AssessUserInput(request.Message);
+            if (assessment.IsFlagged && assessment.Severity == GuardrailSeverity.High)
+            {
+                activity?.SetTag("guardrail.blocked", true);
+                foreach (var rule in assessment.MatchedRules)
+                {
+                    TenantCopilotTelemetry.RecordGuardrailEvent(tenant.TenantId, "agent_run", assessment.Severity.ToString(), rule);
+                }
+
+                var trace = new AgentToolTrace(
+                    Step: 1,
+                    ToolName: "prompt_injection_guard",
+                    ArgumentsJson: "{}",
+                    Outcome: "BlockedByPolicy",
+                    ResultSummary: $"Blocked by prompt-injection guardrail ({string.Join(", ", assessment.MatchedRules)}).",
+                    DurationMs: 0);
+
+                return new AgentRunResponse(
+                    Answer: RagService.BlockedByGuardrailMessage,
+                    Status: "BlockedByGuardrail",
+                    ToolTraces: [trace],
+                    PendingApprovals: [],
+                    Iterations: 0,
+                    PromptVersion: PromptRegistry.AgentPromptVersion,
+                    ModelUsed: BlockedByGuardrailModel,
+                    UsedFallback: false,
+                    LatencyMs: 0,
+                    TenantId: tenant.TenantId,
+                    EffectiveRoles: effectiveRoles);
+            }
         }
 
         var agentOpts = _agentOptions.Value;
@@ -160,6 +206,7 @@ public sealed class SupportAgentService
                     Outcome: execution.Outcome,
                     ResultSummary: execution.Summary,
                     DurationMs: execution.DurationMs));
+                TenantCopilotTelemetry.RecordAgentToolCall(tenant.TenantId, call.Name, execution.Outcome);
 
                 if (execution.PendingApproval is not null)
                 {

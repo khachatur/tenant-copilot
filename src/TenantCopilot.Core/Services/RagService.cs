@@ -5,8 +5,10 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
+using TenantCopilot.Core.Guardrails;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
+using TenantCopilot.Core.Observability;
 using TenantCopilot.Core.Options;
 using TenantCopilot.Core.Prompts;
 using TenantCopilot.Core.Rag;
@@ -26,8 +28,11 @@ namespace TenantCopilot.Core.Services;
 public sealed partial class RagService
 {
     public const string NoAuthorizedContextModel = "none (no-authorized-context)";
+    public const string BlockedByGuardrailModel = "blocked (prompt-injection-guardrail)";
     public const string NoAuthorizedContextMessage =
         "I could not find any authorized documents in your tenant knowledge base matching this question.";
+    public const string BlockedByGuardrailMessage =
+        "Your request was blocked by the prompt-injection guardrail before reaching the model.";
 
     private readonly IDocumentChunker _chunker;
     private readonly IEmbeddingGenerator<string, Embedding<float>> _embeddingGenerator;
@@ -36,6 +41,8 @@ public sealed partial class RagService
     private readonly ITenantContextAccessor _tenantAccessor;
     private readonly IOptions<RagOptions> _ragOptions;
     private readonly IOptions<AiProviderOptions> _aiOptions;
+    private readonly IPromptInjectionGuard _promptGuard;
+    private readonly GuardrailOptions _guardrailOptions;
 
     public RagService(
         IDocumentChunker chunker,
@@ -44,7 +51,9 @@ public sealed partial class RagService
         IChatClient chatClient,
         ITenantContextAccessor tenantAccessor,
         IOptions<RagOptions> ragOptions,
-        IOptions<AiProviderOptions> aiOptions)
+        IOptions<AiProviderOptions> aiOptions,
+        IPromptInjectionGuard? promptGuard = null,
+        IOptions<GuardrailOptions>? guardrailOptions = null)
     {
         _chunker = chunker;
         _embeddingGenerator = embeddingGenerator;
@@ -53,6 +62,8 @@ public sealed partial class RagService
         _tenantAccessor = tenantAccessor;
         _ragOptions = ragOptions;
         _aiOptions = aiOptions;
+        _promptGuard = promptGuard ?? new PromptInjectionGuard();
+        _guardrailOptions = guardrailOptions?.Value ?? new GuardrailOptions();
     }
 
     public async Task<IngestDocumentResponse> IngestAsync(
@@ -279,6 +290,8 @@ public sealed partial class RagService
         CancellationToken cancellationToken = default)
     {
         var tenant = RequireTenantContext();
+        using var activity = TenantCopilotTelemetry.ActivitySource.StartActivity("rag.query");
+        activity?.SetTag("tenant.id", tenant.TenantId);
         var effectiveRoles = RbacPolicy.NormalizeRoles(tenant.Roles);
         if (string.IsNullOrWhiteSpace(request.Question))
         {
@@ -286,6 +299,35 @@ public sealed partial class RagService
         }
 
         var sw = Stopwatch.StartNew();
+
+        // Direct prompt-injection defense before retrieval or LLM spend.
+        if (_guardrailOptions.Enabled && _guardrailOptions.BlockOnHighRiskUserInput)
+        {
+            var assessment = _promptGuard.AssessUserInput(request.Question);
+            if (assessment.IsFlagged && assessment.Severity == GuardrailSeverity.High)
+            {
+                sw.Stop();
+                activity?.SetTag("guardrail.blocked", true);
+                foreach (var rule in assessment.MatchedRules)
+                {
+                    TenantCopilotTelemetry.RecordGuardrailEvent(tenant.TenantId, "rag_query", assessment.Severity.ToString(), rule);
+                }
+
+                TenantCopilotTelemetry.RecordRagQuery(tenant.TenantId, grounded: false);
+                return new RagQueryResponse(
+                    Answer: BlockedByGuardrailMessage,
+                    Grounded: false,
+                    Citations: [],
+                    RetrievedChunks: 0,
+                    PromptVersion: PromptRegistry.RagPromptVersion,
+                    ModelUsed: BlockedByGuardrailModel,
+                    UsedFallback: false,
+                    LatencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                    TenantId: tenant.TenantId,
+                    EffectiveRoles: effectiveRoles);
+            }
+        }
+
         var retrievedHits = await RetrieveHybridAsync(
             tenant.TenantId,
             effectiveRoles,
@@ -296,12 +338,15 @@ public sealed partial class RagService
             request.SourcePrefix,
             cancellationToken);
 
-        var hits = PackContextHits(retrievedHits, _ragOptions.Value.Search.MaxContextChars);
+        var hits = SanitizeHitsIfEnabled(
+            PackContextHits(retrievedHits, _ragOptions.Value.Search.MaxContextChars),
+            tenant.TenantId);
 
         // Deterministic Zero-Context Fast Path: avoid hallucination and LLM spend when no authorized chunks exist.
         if (hits.Count == 0)
         {
             sw.Stop();
+            TenantCopilotTelemetry.RecordRagQuery(tenant.TenantId, grounded: false);
             return new RagQueryResponse(
                 Answer: NoAuthorizedContextMessage,
                 Grounded: false,
@@ -334,7 +379,13 @@ public sealed partial class RagService
             ? "Unable to generate a grounded response from the retrieved context."
             : response.Text.Trim();
 
+        if (_guardrailOptions.Enabled && _guardrailOptions.RedactSensitiveOutput)
+        {
+            answer = _promptGuard.SanitizeOutput(answer);
+        }
+
         var citations = ExtractVerifiedCitations(answer, hits);
+        TenantCopilotTelemetry.RecordRagQuery(tenant.TenantId, grounded: true);
         var usedFallback = response.AdditionalProperties is not null &&
                            response.AdditionalProperties.TryGetValue(UsageMeteringChatClient.UsedFallbackKey, out var fb) &&
                            fb is true;
@@ -363,6 +414,8 @@ public sealed partial class RagService
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var tenant = RequireTenantContext();
+        using var activity = TenantCopilotTelemetry.ActivitySource.StartActivity("rag.query.stream");
+        activity?.SetTag("tenant.id", tenant.TenantId);
         var effectiveRoles = RbacPolicy.NormalizeRoles(tenant.Roles);
         if (string.IsNullOrWhiteSpace(request.Question))
         {
@@ -370,6 +423,40 @@ public sealed partial class RagService
         }
 
         var sw = Stopwatch.StartNew();
+
+        if (_guardrailOptions.Enabled && _guardrailOptions.BlockOnHighRiskUserInput)
+        {
+            var assessment = _promptGuard.AssessUserInput(request.Question);
+            if (assessment.IsFlagged && assessment.Severity == GuardrailSeverity.High)
+            {
+                sw.Stop();
+                activity?.SetTag("guardrail.blocked", true);
+                foreach (var rule in assessment.MatchedRules)
+                {
+                    TenantCopilotTelemetry.RecordGuardrailEvent(tenant.TenantId, "rag_query_stream", assessment.Severity.ToString(), rule);
+                }
+
+                TenantCopilotTelemetry.RecordRagQuery(tenant.TenantId, grounded: false);
+                yield return new RagStreamEvent(
+                    EventType: "metadata",
+                    Grounded: false,
+                    RetrievedChunks: 0,
+                    Citations: [],
+                    PromptVersion: PromptRegistry.RagPromptVersion,
+                    TenantId: tenant.TenantId,
+                    EffectiveRoles: effectiveRoles);
+                yield return new RagStreamEvent(EventType: "delta", Delta: BlockedByGuardrailMessage);
+                yield return new RagStreamEvent(
+                    EventType: "done",
+                    Grounded: false,
+                    CitationIndicesUsed: [],
+                    ModelUsed: BlockedByGuardrailModel,
+                    UsedFallback: false,
+                    LatencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+                yield break;
+            }
+        }
+
         var retrievedHits = await RetrieveHybridAsync(
             tenant.TenantId,
             effectiveRoles,
@@ -380,7 +467,9 @@ public sealed partial class RagService
             request.SourcePrefix,
             cancellationToken);
 
-        var hits = PackContextHits(retrievedHits, _ragOptions.Value.Search.MaxContextChars);
+        var hits = SanitizeHitsIfEnabled(
+            PackContextHits(retrievedHits, _ragOptions.Value.Search.MaxContextChars),
+            tenant.TenantId);
 
         // Zero-Context Fast Path in streaming mode: zero LLM calls.
         if (hits.Count == 0)
@@ -645,6 +734,40 @@ public sealed partial class RagService
             DenseScore: hit.DenseScore,
             LexicalScore: hit.LexicalScore,
             MatchedBy: hit.MatchedBy);
+    }
+
+    private IReadOnlyList<HybridSearchHit> SanitizeHitsIfEnabled(
+        IReadOnlyList<HybridSearchHit> hits,
+        string tenantId)
+    {
+        if (!_guardrailOptions.Enabled || !_guardrailOptions.SanitizeRetrievedChunks || hits.Count == 0)
+        {
+            return hits;
+        }
+
+        var sanitized = new List<HybridSearchHit>(hits.Count);
+        foreach (var hit in hits)
+        {
+            var assessment = _promptGuard.SanitizeRetrievedChunk(hit.Chunk.Content);
+            if (assessment.IsFlagged)
+            {
+                foreach (var rule in assessment.MatchedRules)
+                {
+                    TenantCopilotTelemetry.RecordGuardrailEvent(tenantId, "rag_chunk", assessment.Severity.ToString(), rule);
+                }
+
+                sanitized.Add(hit with
+                {
+                    Chunk = hit.Chunk with { Content = assessment.SanitizedText ?? hit.Chunk.Content }
+                });
+            }
+            else
+            {
+                sanitized.Add(hit);
+            }
+        }
+
+        return sanitized;
     }
 
     private TenantContext RequireTenantContext()
