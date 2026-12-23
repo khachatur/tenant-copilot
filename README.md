@@ -6,7 +6,7 @@
 [![MCP](https://img.shields.io/badge/MCP%20C%23%20SDK-2.5.0-000000)](https://modelcontextprotocol.io/)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Aspire%20Dashboard-F5A800)](https://opentelemetry.io/)
 
-A **production-oriented `.NET 10` AI engineering starter** built as both a **Senior .NET AI Engineer portfolio showcase** and a reusable technical foundation for a **multi-tenant B2B AI SaaS**.
+A **production-ready `.NET 10` multi-tenant B2B AI SaaS starter** engineered with clean abstractions, strict security boundaries, automated evaluations, and full observability.
 
 Every workflow demonstrates the core production principle: **probabilistic LLM reasoning wrapped inside deterministic C# contracts, tenant/RBAC security boundaries, Human-in-the-Loop (HITL) controls, automated evals, and full OpenTelemetry observability**.
 
@@ -177,10 +177,32 @@ Set via `dotnet user-secrets` in `src/TenantCopilot.Api` or `appsettings.Local.j
 
 ---
 
-## 7-Day Sprint Roadmap
+## Core Capabilities
 
-- [x] **Day 1:** `Microsoft.Extensions.AI` pipeline (`IChatClient`, metering & failover middleware, structured outputs, SSE streaming, deterministic guardrails)
-- [x] **Day 2–3:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator`, chunking, BM25 + Cosine + RRF, idempotent fingerprinting, batch/file upload, streaming RAG SSE)
-- [x] **Day 4:** Agents, Tool Calling, deterministic policy validation & Human-in-the-Loop approvals
-- [x] **Day 5:** Standalone C# MCP Server (`ModelContextProtocol` 2.5.0 SDK — tools, resources, prompts over `stdio`)
-- [x] **Day 6:** Automated xUnit AI Eval suite (`golden-dataset.json`), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard & portfolio README
+- **LLM Pipeline & Resilience:** `Microsoft.Extensions.AI` middleware stack (`UseLogging` → `UsageMeteringChatClient` → `FailoverChatClient`) with structured JSON outputs, SSE streaming, per-tenant token/cost metering, and pluggable providers (`Mock`, `Gemini`, `OpenAI`, `Ollama`).
+- **Multi-Tenant Hybrid RAG + RBAC:** `IEmbeddingGenerator` with metering, markdown-aware chunking, content-hash idempotent ingestion (skipping unchanged re-embeddings), batch and multipart file upload (`.md`, `.txt`, `.json`, `.csv`), Okapi BM25 + Cosine + weighted RRF, context-window budget packing, fail-closed `tenant_id` / `allowed_roles` pre-filters (`InMemory` & `Qdrant`), RBAC write/delete protection, and streaming grounded answers with verified `[n]` citations.
+- **Tool-Calling Agent & HITL:** Bounded multi-step tool loop via `AIFunctionFactory` (without exposing `tenantId` to the LLM), deterministic RBAC and business-rule validation before side effects, Human-in-the-Loop approval queues for high-value refunds (`>= $500`) and API key revocations, atomic per-entity locks, and optional four-eyes enforcement.
+- **Standalone C# MCP Server:** Official `ModelContextProtocol` 2.5.0 server over `stdio` JSON-RPC exposing 8 tools, 3 resources, and 2 prompts with server-pinned tenant/RBAC identity and all logs routed strictly to `stderr`.
+- **Guardrails & Automated AI Evals:** Direct prompt-injection blocking (0 LLM calls), indirect RAG chunk sanitization, output secret redaction, deterministic post-LLM triage guardrails (`Security`, `Critical`, `GDPR`, high-value refunds, low confidence), and CI-friendly `xUnit` eval gates over `golden-dataset.json`.
+- **Observability:** OpenTelemetry tracing, metrics, and structured logs (`TenantCopilot.AI` `ActivitySource` and `Meter`) wired via OTLP to the Aspire Dashboard.
+
+---
+
+## Solution Structure
+
+```text
+TenantCopilot.slnx
+├── src/
+│   ├── TenantCopilot.Core/       # AI pipeline, RAG, RBAC, Guardrails, Agent, HITL, Evals, Telemetry
+│   ├── TenantCopilot.Api/        # .NET 10 Minimal API (REST, SSE streaming, OpenTelemetry)
+│   └── TenantCopilot.McpServer/  # Standalone C# MCP server (stdio JSON-RPC, stderr logging)
+├── tests/
+│   └── TenantCopilot.Tests/      # Unit, integration, MCP JSON-RPC, live Qdrant & xUnit AI eval tests
+├── samples/
+│   ├── kb/                       # Sample tenant knowledge base markdown documents
+│   └── mcp/                      # Sample MCP client configuration (claude_desktop_config.json)
+├── scripts/
+│   ├── verify-qdrant.ps1         # Start Qdrant via Docker and run opt-in live integration tests
+│   └── start-observability.ps1   # Start Aspire Dashboard (OTLP UI)
+└── docker-compose.yml            # Qdrant, Aspire Dashboard, and optional local Ollama profile
+```
