@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TenantCopilot.Api/TenantCopilot.Api.csproj" />
+    <Project Path="src/TenantCopilot.Core/TenantCopilot.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TenantCopilot.Tests/TenantCopilot.Tests.csproj" />
+  </Folder>
+</Solution>

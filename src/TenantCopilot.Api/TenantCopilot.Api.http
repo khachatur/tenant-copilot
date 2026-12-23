@@ -1,0 +1,47 @@
+@baseUrl = http://localhost:5000
+
+### Health check
+GET {{baseUrl}}/health
+
+### Triage - Billing (high confidence, no human escalation)
+POST {{baseUrl}}/api/triage
+Content-Type: application/json
+X-Tenant-Id: acme-corp
+X-User-Id: alice
+
+{
+  "message": "We were charged twice on our monthly invoice #4421 and need a refund."
+}
+
+### Triage - Security (deterministic guardrail forces needsHumanReview = true)
+POST {{baseUrl}}/api/triage
+Content-Type: application/json
+X-Tenant-Id: acme-corp
+
+{
+  "message": "We suspect unauthorized access and a possible data breach on our admin account."
+}
+
+### Triage - Ambiguous (low confidence forces needsHumanReview = true)
+POST {{baseUrl}}/api/triage
+Content-Type: application/json
+X-Tenant-Id: beta-inc
+
+{
+  "message": "Something weird happened, maybe unclear."
+}
+
+### Streaming Chat (Server-Sent Events)
+POST {{baseUrl}}/api/chat/stream
+Content-Type: application/json
+X-Tenant-Id: acme-corp
+
+{
+  "message": "Summarize how Microsoft.Extensions.AI middleware works in 3 bullets."
+}
+
+### Usage summary for acme-corp
+GET {{baseUrl}}/api/usage/acme-corp
+
+### Usage summary for beta-inc
+GET {{baseUrl}}/api/usage/beta-inc
