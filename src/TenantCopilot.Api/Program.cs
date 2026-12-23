@@ -10,6 +10,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOpenApi();
 builder.Services.AddTenantCopilotAi(builder.Configuration);
+builder.Services.AddTenantCopilotRag(builder.Configuration);
 
 var app = builder.Build();
 
@@ -50,9 +51,10 @@ app.Use(async (context, next) =>
     }
 });
 
-app.MapGet("/health", (IOptions<AiProviderOptions> aiOptions) =>
+app.MapGet("/health", (IOptions<AiProviderOptions> aiOptions, IOptions<RagOptions> ragOptions) =>
 {
     var opts = aiOptions.Value;
+    var rag = ragOptions.Value;
     return Results.Ok(new
     {
         status = "healthy",
@@ -61,7 +63,10 @@ app.MapGet("/health", (IOptions<AiProviderOptions> aiOptions) =>
         primaryModel = opts.Primary.Model,
         fallbackProvider = opts.Fallback?.Provider,
         fallbackModel = opts.Fallback?.Model,
-        lowConfidenceThreshold = opts.LowConfidenceThreshold
+        lowConfidenceThreshold = opts.LowConfidenceThreshold,
+        vectorStoreProvider = rag.VectorStore.Provider,
+        embeddingProvider = rag.Embeddings.Provider,
+        embeddingModel = rag.Embeddings.Model
     });
 });
 
@@ -105,6 +110,70 @@ app.MapPost("/api/chat/stream", async (
 
     await httpContext.Response.WriteAsync("event: done\ndata: {}\n\n", ct);
     await httpContext.Response.Body.FlushAsync(ct);
+});
+
+app.MapPost("/api/rag/documents", async (
+    IngestDocumentRequest request,
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Content))
+    {
+        return Results.BadRequest(new { error = "Title and Content are required." });
+    }
+
+    var result = await ragService.IngestAsync(request, ct);
+    return Results.Ok(result);
+});
+
+app.MapGet("/api/rag/documents", async (
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    var docs = await ragService.ListDocumentsAsync(ct);
+    return Results.Ok(docs);
+});
+
+app.MapDelete("/api/rag/documents/{documentId}", async (
+    string documentId,
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(documentId))
+    {
+        return Results.BadRequest(new { error = "documentId is required." });
+    }
+
+    await ragService.DeleteDocumentAsync(documentId, ct);
+    return Results.NoContent();
+});
+
+app.MapPost("/api/rag/search", async (
+    RagSearchRequest request,
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Query))
+    {
+        return Results.BadRequest(new { error = "Query is required." });
+    }
+
+    var result = await ragService.SearchAsync(request, ct);
+    return Results.Ok(result);
+});
+
+app.MapPost("/api/rag/query", async (
+    RagQueryRequest request,
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Question))
+    {
+        return Results.BadRequest(new { error = "Question is required." });
+    }
+
+    var result = await ragService.QueryAsync(request, ct);
+    return Results.Ok(result);
 });
 
 app.MapGet("/api/usage/{tenantId}", (string tenantId, IUsageTracker usageTracker) =>

@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using TenantCopilot.Core.Models;
 
@@ -7,9 +8,10 @@ namespace TenantCopilot.Core.Middleware;
 
 /// <summary>
 /// Built-in zero-key local demo provider so the full API, structured outputs,
-/// streaming SSE, and metering middleware work immediately before configuring Gemini/Ollama.
+/// streaming SSE, Hybrid RAG citations, and metering middleware work immediately
+/// before configuring Gemini/Ollama.
 /// </summary>
-public sealed class DemoChatClient : IChatClient
+public sealed partial class DemoChatClient : IChatClient
 {
     private readonly string _modelId;
 
@@ -28,7 +30,9 @@ public sealed class DemoChatClient : IChatClient
 
         var replyText = isStructuredJson
             ? BuildTriageJson(userText)
-            : BuildChatText(userText);
+            : userText.Contains("<retrieved_context>", StringComparison.OrdinalIgnoreCase)
+                ? BuildRagAnswer(userText)
+                : BuildChatText(userText);
 
         var inputTokens = EstimateTokens(string.Join(' ', messages.Select(m => m.Text)));
         var outputTokens = EstimateTokens(replyText);
@@ -201,6 +205,45 @@ public sealed class DemoChatClient : IChatClient
                "Configure Ai:Primary:Provider to Gemini or Ollama to switch providers without changing a single line of business code.";
     }
 
+    private static string BuildRagAnswer(string userText)
+    {
+        var matches = SourceBlockRegex().Matches(userText);
+        if (matches.Count == 0)
+        {
+            return "I do not have enough authorized information in the retrieved context to answer this question.";
+        }
+
+        var first = matches[0];
+        var firstIndex = first.Groups["index"].Value;
+        var firstTitle = first.Groups["title"].Value;
+        var firstExcerpt = CompactExcerpt(first.Groups["body"].Value, 220);
+
+        if (matches.Count >= 2)
+        {
+            var second = matches[1];
+            var secondIndex = second.Groups["index"].Value;
+            var secondTitle = second.Groups["title"].Value;
+            var secondExcerpt = CompactExcerpt(second.Groups["body"].Value, 160);
+
+            return $"[Demo RAG Mode] Based on the authorized tenant documents:\n" +
+                   $"- {firstExcerpt} [{firstIndex}] ({firstTitle})\n" +
+                   $"- Additional context: {secondExcerpt} [{secondIndex}] ({secondTitle})";
+        }
+
+        return $"[Demo RAG Mode] Based on \"{firstTitle}\": {firstExcerpt} [{firstIndex}]";
+    }
+
+    private static string CompactExcerpt(string body, int maxLength)
+    {
+        var normalized = Regex.Replace(body.Trim(), @"\s+", " ");
+        return normalized.Length <= maxLength
+            ? normalized
+            : normalized[..maxLength].TrimEnd() + "...";
+    }
+
     private static long EstimateTokens(string text) =>
         Math.Max(1, (long)Math.Ceiling(text.Length / 4.0));
+
+    [GeneratedRegex(@"<source\s+index=""(?<index>\d+)""\s+title=""(?<title>[^""]*)""[^>]*>\s*(?<body>[\s\S]*?)\s*</source>", RegexOptions.IgnoreCase)]
+    private static partial Regex SourceBlockRegex();
 }

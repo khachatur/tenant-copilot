@@ -9,6 +9,7 @@ using OpenAI;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
 using TenantCopilot.Core.Options;
+using TenantCopilot.Core.Rag;
 using TenantCopilot.Core.Services;
 using FailoverChatClient = TenantCopilot.Core.Middleware.FailoverChatClient;
 
@@ -62,6 +63,93 @@ public static class DependencyInjection
         services.AddScoped<ChatStreamService>();
 
         return services;
+    }
+
+    public static IServiceCollection AddTenantCopilotRag(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.Configure<RagOptions>(configuration.GetSection(RagOptions.SectionName));
+        services.AddSingleton<IDocumentChunker>(sp =>
+            new MarkdownAwareTextChunker(sp.GetRequiredService<IOptions<RagOptions>>()));
+
+        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(sp =>
+        {
+            var ragOptions = sp.GetRequiredService<IOptions<RagOptions>>();
+            var tenantAccessor = sp.GetRequiredService<ITenantContextAccessor>();
+            var usageTracker = sp.GetRequiredService<IUsageTracker>();
+            var loggerFactory = sp.GetRequiredService<ILoggerFactory>();
+
+            var inner = CreateEmbeddingGenerator(ragOptions.Value.Embeddings);
+            return new UsageMeteringEmbeddingGenerator(
+                inner,
+                tenantAccessor,
+                usageTracker,
+                ragOptions,
+                loggerFactory.CreateLogger<UsageMeteringEmbeddingGenerator>());
+        });
+
+        services.AddSingleton<IVectorStore>(sp =>
+        {
+            var ragOptions = sp.GetRequiredService<IOptions<RagOptions>>();
+            var provider = ragOptions.Value.VectorStore.Provider?.Trim() ?? "InMemory";
+            var loggerFactory = sp.GetRequiredService<ILoggerFactory>();
+
+            return provider.ToLowerInvariant() switch
+            {
+                "inmemory" or "memory" => new InMemoryVectorStore(),
+                "qdrant" => new QdrantVectorStore(ragOptions, loggerFactory.CreateLogger<QdrantVectorStore>()),
+                _ => throw new InvalidOperationException(
+                    $"Unsupported vector store provider '{ragOptions.Value.VectorStore.Provider}'. Supported values: InMemory, Qdrant.")
+            };
+        });
+
+        services.AddScoped<RagService>();
+        return services;
+    }
+
+    public static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator(EmbeddingConfig config)
+    {
+        var provider = config.Provider?.Trim() ?? "Mock";
+
+        return provider.ToLowerInvariant() switch
+        {
+            "mock" or "demo" => new DeterministicHashEmbeddingGenerator(
+                dimensions: config.Dimensions > 0 ? config.Dimensions : 256,
+                modelId: string.IsNullOrWhiteSpace(config.Model) ? "hash-embed-256" : config.Model),
+            "ollama" => new OllamaApiClient(
+                new Uri(string.IsNullOrWhiteSpace(config.Endpoint) ? DefaultOllamaEndpoint : config.Endpoint),
+                string.IsNullOrWhiteSpace(config.Model) ? "nomic-embed-text" : config.Model),
+            "gemini" => CreateOpenAiCompatibleEmbeddingGenerator(
+                config,
+                defaultEndpoint: DefaultGeminiEndpoint,
+                defaultModel: "text-embedding-004"),
+            "openai" => CreateOpenAiCompatibleEmbeddingGenerator(
+                config,
+                defaultEndpoint: null,
+                defaultModel: "text-embedding-3-small"),
+            _ => throw new InvalidOperationException(
+                $"Unsupported embedding provider '{config.Provider}'. Supported values: Mock, Gemini, OpenAI, Ollama.")
+        };
+    }
+
+    private static IEmbeddingGenerator<string, Embedding<float>> CreateOpenAiCompatibleEmbeddingGenerator(
+        EmbeddingConfig config,
+        string? defaultEndpoint,
+        string defaultModel)
+    {
+        if (string.IsNullOrWhiteSpace(config.ApiKey))
+        {
+            throw new InvalidOperationException(
+                $"API key is required for embedding provider '{config.Provider}'. Set it via dotnet user-secrets or environment variables (Rag:Embeddings:ApiKey).");
+        }
+
+        var model = string.IsNullOrWhiteSpace(config.Model) ? defaultModel : config.Model;
+        var endpoint = string.IsNullOrWhiteSpace(config.Endpoint) ? defaultEndpoint : config.Endpoint;
+
+        var client = !string.IsNullOrWhiteSpace(endpoint)
+            ? new OpenAIClient(new ApiKeyCredential(config.ApiKey), new OpenAIClientOptions { Endpoint = new Uri(endpoint) })
+            : new OpenAIClient(new ApiKeyCredential(config.ApiKey));
+
+        return client.GetEmbeddingClient(model).AsIEmbeddingGenerator();
     }
 
     public static IChatClient CreateProviderClient(ProviderConfig config)
