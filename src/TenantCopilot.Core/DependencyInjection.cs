@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OllamaSharp;
 using OpenAI;
+using TenantCopilot.Core.Agents;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
 using TenantCopilot.Core.Options;
@@ -103,6 +104,15 @@ public static class DependencyInjection
         });
 
         services.AddScoped<RagService>();
+        return services;
+    }
+
+    public static IServiceCollection AddTenantCopilotAgents(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.Configure<AgentOptions>(configuration.GetSection(AgentOptions.SectionName));
+        services.AddSingleton<ITenantOperationsStore, InMemoryTenantOperationsStore>();
+        services.AddSingleton<IApprovalStore, InMemoryApprovalStore>();
+        services.AddScoped<SupportAgentService>();
         return services;
     }
 

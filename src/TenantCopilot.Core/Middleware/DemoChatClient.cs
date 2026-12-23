@@ -1,7 +1,10 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
+using TenantCopilot.Core.Agents;
 using TenantCopilot.Core.Models;
 
 namespace TenantCopilot.Core.Middleware;
@@ -25,7 +28,15 @@ public sealed partial class DemoChatClient : IChatClient
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var userText = ExtractLastUserMessage(messages);
+        var messageList = messages as IList<ChatMessage> ?? messages.ToList();
+        var userText = ExtractLastUserMessage(messageList);
+
+        // Agent tool-calling mode for Day 4 zero-key local execution.
+        if (options?.Tools is { Count: > 0 } && options.ResponseFormat is not ChatResponseFormatJson)
+        {
+            return Task.FromResult(BuildAgentResponse(messageList, userText));
+        }
+
         var isStructuredJson = options?.ResponseFormat is ChatResponseFormatJson;
 
         var replyText = isStructuredJson
@@ -34,7 +45,7 @@ public sealed partial class DemoChatClient : IChatClient
                 ? BuildRagAnswer(userText)
                 : BuildChatText(userText);
 
-        var inputTokens = EstimateTokens(string.Join(' ', messages.Select(m => m.Text)));
+        var inputTokens = EstimateTokens(string.Join(' ', messageList.Select(m => m.Text)));
         var outputTokens = EstimateTokens(replyText);
 
         var response = new ChatResponse(new ChatMessage(ChatRole.Assistant, replyText))
@@ -243,9 +254,204 @@ public sealed partial class DemoChatClient : IChatClient
             : normalized[..maxLength].TrimEnd() + "...";
     }
 
+    private ChatResponse BuildAgentResponse(IList<ChatMessage> messages, string userText)
+    {
+        var cleanedUserText = userText
+            .Replace("<user_input>", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("</user_input>", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Trim();
+        var lower = cleanedUserText.ToLowerInvariant();
+
+        var toolResults = messages
+            .SelectMany(m => m.Contents.OfType<FunctionResultContent>())
+            .ToList();
+        var calledToolNames = messages
+            .SelectMany(m => m.Contents.OfType<FunctionCallContent>())
+            .Select(c => c.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var invoiceMatch = InvoiceIdRegex().Match(cleanedUserText);
+        var keyMatch = ApiKeyIdRegex().Match(cleanedUserText);
+        var wantsRefund = lower.Contains("refund");
+        var wantsRevoke = lower.Contains("revoke");
+        var wantsPolicy = lower.Contains("policy") || lower.Contains("threshold");
+        var wantsUsage = lower.Contains("usage") || lower.Contains("token") || lower.Contains("cost");
+
+        // Step 1: initial read/action calls
+        if (toolResults.Count == 0)
+        {
+            var calls = new List<AIContent>();
+            if (wantsRevoke && keyMatch.Success)
+            {
+                calls.Add(new FunctionCallContent(
+                    callId: "demo-call-1",
+                    name: AgentToolCatalog.RevokeApiKey,
+                    arguments: new Dictionary<string, object?>
+                    {
+                        ["keyId"] = keyMatch.Value,
+                        ["reason"] = cleanedUserText
+                    }));
+            }
+            else if (invoiceMatch.Success)
+            {
+                calls.Add(new FunctionCallContent(
+                    callId: "demo-call-1",
+                    name: AgentToolCatalog.GetInvoiceStatus,
+                    arguments: new Dictionary<string, object?>
+                    {
+                        ["invoiceId"] = invoiceMatch.Value.ToUpperInvariant()
+                    }));
+
+                if (wantsPolicy)
+                {
+                    calls.Add(new FunctionCallContent(
+                        callId: "demo-call-2",
+                        name: AgentToolCatalog.SearchKnowledgeBase,
+                        arguments: new Dictionary<string, object?>
+                        {
+                            ["query"] = cleanedUserText,
+                            ["topK"] = 3
+                        }));
+                }
+            }
+            else if (wantsUsage)
+            {
+                calls.Add(new FunctionCallContent(
+                    callId: "demo-call-1",
+                    name: AgentToolCatalog.GetTenantUsage,
+                    arguments: new Dictionary<string, object?>()));
+            }
+            else
+            {
+                calls.Add(new FunctionCallContent(
+                    callId: "demo-call-1",
+                    name: AgentToolCatalog.SearchKnowledgeBase,
+                    arguments: new Dictionary<string, object?>
+                    {
+                        ["query"] = cleanedUserText,
+                        ["topK"] = 3
+                    }));
+            }
+
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, calls))
+            {
+                ModelId = _modelId,
+                Usage = new UsageDetails
+                {
+                    InputTokenCount = EstimateTokens(cleanedUserText),
+                    OutputTokenCount = 24,
+                    TotalTokenCount = EstimateTokens(cleanedUserText) + 24
+                }
+            };
+        }
+
+        // Step 2: after inspecting invoice status, attempt refund if user asked for one
+        if (calledToolNames.Contains(AgentToolCatalog.GetInvoiceStatus) &&
+            wantsRefund &&
+            invoiceMatch.Success &&
+            !calledToolNames.Contains(AgentToolCatalog.IssueRefund))
+        {
+            var amount = ExtractRefundAmount(cleanedUserText, toolResults);
+            var calls = new List<AIContent>
+            {
+                new FunctionCallContent(
+                    callId: "demo-call-refund",
+                    name: AgentToolCatalog.IssueRefund,
+                    arguments: new Dictionary<string, object?>
+                    {
+                        ["invoiceId"] = invoiceMatch.Value.ToUpperInvariant(),
+                        ["amountUsd"] = amount,
+                        ["reason"] = cleanedUserText
+                    })
+            };
+
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, calls))
+            {
+                ModelId = _modelId,
+                Usage = new UsageDetails
+                {
+                    InputTokenCount = EstimateTokens(cleanedUserText) + 40,
+                    OutputTokenCount = 24,
+                    TotalTokenCount = EstimateTokens(cleanedUserText) + 64
+                }
+            };
+        }
+
+        // Step 3: synthesize final response from deterministic tool results
+        var sb = new StringBuilder();
+        sb.AppendLine("[Demo Agent Mode] Summary of verified tool actions:");
+        foreach (var result in toolResults)
+        {
+            var resultStr = result.Result?.ToString() ?? string.Empty;
+            sb.AppendLine($"- {CompactExcerpt(resultStr, 260)}");
+        }
+
+        var finalReply = sb.ToString().Trim();
+        return new ChatResponse(new ChatMessage(ChatRole.Assistant, finalReply))
+        {
+            ModelId = _modelId,
+            Usage = new UsageDetails
+            {
+                InputTokenCount = EstimateTokens(cleanedUserText) + 80,
+                OutputTokenCount = EstimateTokens(finalReply),
+                TotalTokenCount = EstimateTokens(cleanedUserText) + 80 + EstimateTokens(finalReply)
+            }
+        };
+    }
+
+    private static decimal ExtractRefundAmount(string userText, IList<FunctionResultContent> toolResults)
+    {
+        // Prefer explicit dollar amount in user text (e.g., $1,200 or $250.50).
+        var dollarMatch = DollarAmountRegex().Match(userText);
+        if (dollarMatch.Success &&
+            decimal.TryParse(dollarMatch.Groups[1].Value.Replace(",", string.Empty), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed) &&
+            parsed > 0m)
+        {
+            return parsed;
+        }
+
+        // Fall back to remaining invoice amount from get_invoice_status JSON payload.
+        foreach (var result in toolResults)
+        {
+            var raw = result.Result?.ToString();
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(raw);
+                if (doc.RootElement.TryGetProperty("amountUsd", out var amountEl) &&
+                    amountEl.TryGetDecimal(out var invoiceAmount) &&
+                    invoiceAmount > 0m)
+                {
+                    var refunded = doc.RootElement.TryGetProperty("refundedAmountUsd", out var refEl) && refEl.TryGetDecimal(out var r)
+                        ? r
+                        : 0m;
+                    return Math.Max(0m, invoiceAmount - refunded);
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return 0m;
+    }
+
     private static long EstimateTokens(string text) =>
         Math.Max(1, (long)Math.Ceiling(text.Length / 4.0));
 
     [GeneratedRegex(@"<source\s+index=""(?<index>\d+)""\s+title=""(?<title>[^""]*)""[^>]*>\s*(?<body>[\s\S]*?)\s*</source>", RegexOptions.IgnoreCase)]
     private static partial Regex SourceBlockRegex();
+
+    [GeneratedRegex(@"\bINV-\d+\b", RegexOptions.IgnoreCase)]
+    private static partial Regex InvoiceIdRegex();
+
+    [GeneratedRegex(@"\bkey-[a-z0-9-]+\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ApiKeyIdRegex();
+
+    [GeneratedRegex(@"\$\s*([\d,]+(?:\.\d{1,2})?)")]
+    private static partial Regex DollarAmountRegex();
 }

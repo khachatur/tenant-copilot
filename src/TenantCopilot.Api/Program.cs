@@ -2,9 +2,11 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using TenantCopilot.Core;
+using TenantCopilot.Core.Agents;
 using TenantCopilot.Core.Middleware;
 using TenantCopilot.Core.Models;
 using TenantCopilot.Core.Options;
+using TenantCopilot.Core.Rag;
 using TenantCopilot.Core.Services;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -12,6 +14,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddTenantCopilotAi(builder.Configuration);
 builder.Services.AddTenantCopilotRag(builder.Configuration);
+builder.Services.AddTenantCopilotAgents(builder.Configuration);
 
 var app = builder.Build();
 
@@ -52,10 +55,14 @@ app.Use(async (context, next) =>
     }
 });
 
-app.MapGet("/health", (IOptions<AiProviderOptions> aiOptions, IOptions<RagOptions> ragOptions) =>
+app.MapGet("/health", (
+    IOptions<AiProviderOptions> aiOptions,
+    IOptions<RagOptions> ragOptions,
+    IOptions<AgentOptions> agentOptions) =>
 {
     var opts = aiOptions.Value;
     var rag = ragOptions.Value;
+    var agent = agentOptions.Value;
     return Results.Ok(new
     {
         status = "healthy",
@@ -67,7 +74,9 @@ app.MapGet("/health", (IOptions<AiProviderOptions> aiOptions, IOptions<RagOption
         lowConfidenceThreshold = opts.LowConfidenceThreshold,
         vectorStoreProvider = rag.VectorStore.Provider,
         embeddingProvider = rag.Embeddings.Provider,
-        embeddingModel = rag.Embeddings.Model
+        embeddingModel = rag.Embeddings.Model,
+        agentMaxIterations = agent.MaxToolIterations,
+        hitlRefundThresholdUsd = agent.HitlRefundThresholdUsd
     });
 });
 
@@ -333,6 +342,116 @@ app.MapPost("/api/rag/query/stream", async (
 
         await httpContext.Response.Body.FlushAsync(ct);
     }
+});
+
+app.MapPost("/api/agent/run", async (
+    AgentRunRequest request,
+    SupportAgentService agentService,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Message))
+    {
+        return Results.BadRequest(new { error = "Message is required." });
+    }
+
+    var result = await agentService.RunAsync(request, ct);
+    return Results.Ok(result);
+});
+
+app.MapGet("/api/agent/approvals", (
+    string? status,
+    SupportAgentService agentService) =>
+{
+    ApprovalStatus? parsedStatus = null;
+    if (!string.IsNullOrWhiteSpace(status))
+    {
+        if (!Enum.TryParse<ApprovalStatus>(status.Trim(), ignoreCase: true, out var parsed))
+        {
+            return Results.BadRequest(new { error = $"Invalid status '{status}'. Allowed: Pending, Approved, Rejected, Expired." });
+        }
+
+        parsedStatus = parsed;
+    }
+
+    return Results.Ok(agentService.ListApprovals(parsedStatus));
+});
+
+app.MapPost("/api/agent/approvals/{approvalId}/approve", async (
+    string approvalId,
+    ApprovalDecisionRequest? request,
+    SupportAgentService agentService,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var result = await agentService.ApproveAsync(approvalId, request?.Comment, ct);
+        return Results.Ok(result);
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/agent/approvals/{approvalId}/reject", async (
+    string approvalId,
+    ApprovalDecisionRequest? request,
+    SupportAgentService agentService,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var result = await agentService.RejectAsync(approvalId, request?.Comment, ct);
+        return Results.Ok(result);
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
+});
+
+app.MapGet("/api/agent/invoices/{invoiceId}", (
+    string invoiceId,
+    ITenantContextAccessor tenantAccessor,
+    ITenantOperationsStore operationsStore) =>
+{
+    var tenantId = tenantAccessor.Current?.TenantId ?? "demo-tenant";
+    var invoice = operationsStore.GetInvoice(tenantId, invoiceId);
+    return invoice is null
+        ? Results.NotFound(new { error = $"Invoice '{invoiceId}' was not found for this tenant." })
+        : Results.Ok(invoice);
+});
+
+app.MapGet("/api/agent/api-keys", (
+    ITenantContextAccessor tenantAccessor,
+    ITenantOperationsStore operationsStore) =>
+{
+    var tenant = tenantAccessor.Current;
+    var roles = RbacPolicy.NormalizeRoles(tenant?.Roles);
+    if (!AgentToolCatalog.HasAnyRole(roles, AgentToolCatalog.SecurityApproverRoles))
+    {
+        return Results.Json(
+            new { error = "Viewing API keys requires 'security' or 'admin' role." },
+            statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    return Results.Ok(operationsStore.ListApiKeys(tenant!.TenantId));
 });
 
 app.MapGet("/api/usage/{tenantId}", (string tenantId, IUsageTracker usageTracker) =>

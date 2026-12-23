@@ -2,7 +2,7 @@
 
 A production-oriented `.NET 10` AI engineering starter built as both a **Senior .NET AI Engineer portfolio showcase** and the reusable technical foundation for a **multi-tenant B2B AI SaaS**.
 
-## Architecture (Day 1 + Day 2–3)
+## Architecture (Day 1–4)
 
 ```text
 HTTP Request (X-Tenant-Id / X-User-Id / X-User-Roles)
@@ -15,18 +15,25 @@ Tenant Context Middleware (AsyncLocal<TenantContext>)
     │    ├─ Structured Output: GetResponseAsync<TicketTriageResult>
     │    └─ Deterministic Post-LLM Guardrails (confidence, Critical, Security escalation)
     │
-    └─ Day 2–3: RagService (Multi-Tenant Hybrid RAG + RBAC)
-         ├─ MarkdownAwareTextChunker (headings, overlap, deterministic point IDs)
-         ├─ Document Fingerprinting (SHA-256 skip unchanged re-embeddings -> cost optimization)
-         ├─ RBAC Write/Delete Protection (403 Forbidden for unauthorized roles in same tenant)
-         ├─ Batch & File Upload Ingestion (.md/.txt/.json/.csv, per-item error isolation)
-         ├─ IEmbeddingGenerator Pipeline (UsageMeteringEmbeddingGenerator -> Mock | Gemini | OpenAI | Ollama)
-         ├─ IVectorStore (InMemory | Qdrant HTTP REST API)
-         │    └─ Mandatory Pre-Filters: tenant_id + fail-closed allowed_roles (+ tags/document_id/sourcePrefix)
-         ├─ Parallel Dense (Cosine) + Lexical (Okapi BM25) Retrieval
-         ├─ Weighted Reciprocal Rank Fusion (RRF) + Context-Window Budget Packing
-         ├─ Deterministic Zero-Context Fast Path (0 LLM calls when unauthorized/no match)
-         └─ Standard & Streaming (SSE) Grounded Generation with Verified [n] Citations
+    ├─ Day 2–3: RagService (Multi-Tenant Hybrid RAG + RBAC)
+    │    ├─ MarkdownAwareTextChunker (headings, overlap, deterministic point IDs)
+    │    ├─ Document Fingerprinting (SHA-256 skip unchanged re-embeddings -> cost optimization)
+    │    ├─ RBAC Write/Delete Protection (403 Forbidden for unauthorized roles in same tenant)
+    │    ├─ Batch & File Upload Ingestion (.md/.txt/.json/.csv, per-item error isolation)
+    │    ├─ IEmbeddingGenerator Pipeline (UsageMeteringEmbeddingGenerator -> Mock | Gemini | OpenAI | Ollama)
+    │    ├─ IVectorStore (InMemory | Qdrant HTTP REST API)
+    │    │    └─ Mandatory Pre-Filters: tenant_id + fail-closed allowed_roles (+ tags/document_id/sourcePrefix)
+    │    ├─ Parallel Dense (Cosine) + Lexical (Okapi BM25) Retrieval
+    │    ├─ Weighted Reciprocal Rank Fusion (RRF) + Context-Window Budget Packing
+    │    ├─ Deterministic Zero-Context Fast Path (0 LLM calls when unauthorized/no match)
+    │    └─ Standard & Streaming (SSE) Grounded Generation with Verified [n] Citations
+    │
+    └─ Day 4: SupportAgentService (Tool Calling + Deterministic Validation + HITL)
+         ├─ Bounded Multi-Step Tool Loop (MaxToolIterations, MaxToolCallsPerTurn)
+         ├─ AIFunctionFactory Tool Catalog (no tenantId exposed to LLM!)
+         ├─ Deterministic RBAC & Argument Validation BEFORE every side effect
+         ├─ Human-in-the-Loop Approval Store (high-value refunds >= $500, API key revocation)
+         └─ Atomic Per-Entity Locking & Optional Four-Eyes Policy
     │
     ▼
 Microsoft.Extensions.AI Pipeline (ChatClientBuilder)
@@ -69,6 +76,17 @@ dotnet test
 | `POST` | `/api/rag/query/stream` | Streaming grounded RAG over SSE (`event: metadata`, `data: {"delta":...}`, `event: done`) |
 
 Sample knowledge base documents live in `samples/kb/`.
+
+## Day 4 Agent & Human-in-the-Loop Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/agent/run` | Run bounded multi-step tool-calling agent with deterministic RBAC & validation |
+| `GET` | `/api/agent/approvals` | List HITL approvals for the active tenant (optional `?status=Pending`) |
+| `POST` | `/api/agent/approvals/{approvalId}/approve` | RBAC-protected atomic approval execution (`403`/`404`/`409`) |
+| `POST` | `/api/agent/approvals/{approvalId}/reject` | RBAC-protected rejection with zero side effects |
+| `GET` | `/api/agent/invoices/{invoiceId}` | Fetch tenant-scoped invoice status and refund balance |
+| `GET` | `/api/agent/api-keys` | List tenant API keys (`security` or `admin` role required) |
 
 ## Live Qdrant Verification (Docker)
 
@@ -129,6 +147,7 @@ Set `Ai:Fallback:Provider`, `Ai:Fallback:Model`, and `Ai:Fallback:Endpoint` via 
 
 - [x] **Day 1:** `Microsoft.Extensions.AI` pipeline (`IChatClient`, `DelegatingChatClient` metering & failover, structured outputs, streaming SSE, deterministic guardrails, xUnit tests)
 - [x] **Day 2–3:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator` metering, markdown-aware chunking, Okapi BM25 + Cosine + weighted RRF, fail-closed tenant/role pre-filters, content-hash idempotent ingestion, RBAC write/delete protection, batch/file upload, streaming RAG SSE, live Qdrant opt-in integration suite & sample KB)
-- [ ] **Day 4–5:** Agents, Tool Calling & custom C# MCP Server (`ModelContextProtocol` SDK, HITL)
+- [x] **Day 4:** Agents, Tool Calling, deterministic policy validation & Human-in-the-Loop approval workflow
+- [ ] **Day 5:** Custom C# MCP Server (`ModelContextProtocol` SDK)
 - [ ] **Day 6:** Automated AI Evals (`xUnit` + golden dataset), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard
 - [ ] **Day 7:** Production README + Senior `.NET AI` System Design & Mock Interview

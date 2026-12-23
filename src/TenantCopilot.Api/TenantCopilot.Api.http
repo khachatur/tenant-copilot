@@ -121,6 +121,57 @@ X-Tenant-Id: acme-corp
 X-User-Id: admin-1
 X-User-Roles: admin
 
+### Day 4 Agent - High-value refund pauses for Human-in-the-Loop approval (INV-4421 = $1,200)
+POST {{baseUrl}}/api/agent/run
+Content-Type: application/json
+X-Tenant-Id: acme-corp
+X-User-Id: analyst-1
+X-User-Roles: finance
+
+{
+  "message": "Please check invoice INV-4421 and issue a $1,200 refund due to duplicate billing."
+}
+
+### Day 4 Agent - List pending approvals for acme-corp
+GET {{baseUrl}}/api/agent/approvals?status=Pending
+X-Tenant-Id: acme-corp
+X-User-Id: cfo-1
+X-User-Roles: finance,admin
+
+### Day 4 Agent - Approve a pending action (replace approvalId)
+POST {{baseUrl}}/api/agent/approvals/apr-REPLACE-ME/approve
+Content-Type: application/json
+X-Tenant-Id: acme-corp
+X-User-Id: cfo-1
+X-User-Roles: finance
+
+{
+  "comment": "Verified duplicate invoice charge in Stripe."
+}
+
+### Day 4 Agent - Inspect updated invoice status
+GET {{baseUrl}}/api/agent/invoices/INV-4421
+X-Tenant-Id: acme-corp
+X-User-Id: analyst-1
+X-User-Roles: finance
+
+### Day 4 Agent - Revoke API key pauses for security/admin HITL approval
+POST {{baseUrl}}/api/agent/run
+Content-Type: application/json
+X-Tenant-Id: acme-corp
+X-User-Id: sec-1
+X-User-Roles: security
+
+{
+  "message": "Please revoke API key key-prod-01 due to suspected token leak."
+}
+
+### Day 4 Agent - List tenant API keys (requires security or admin role)
+GET {{baseUrl}}/api/agent/api-keys
+X-Tenant-Id: acme-corp
+X-User-Id: sec-1
+X-User-Roles: security
+
 ### Usage summary for acme-corp
 GET {{baseUrl}}/api/usage/acme-corp
 
