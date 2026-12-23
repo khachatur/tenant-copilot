@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "tenant-copilot": {
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "C:/dev/tenant-copilot/src/TenantCopilot.McpServer/TenantCopilot.McpServer.csproj",
+        "--no-build"
+      ],
+      "env": {
+        "TENANTCOPILOT_TENANT_ID": "acme-corp",
+        "TENANTCOPILOT_USER_ID": "analyst-1",
+        "TENANTCOPILOT_USER_ROLES": "finance"
+      }
+    }
+  }
+}

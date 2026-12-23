@@ -28,12 +28,18 @@ Tenant Context Middleware (AsyncLocal<TenantContext>)
     │    ├─ Deterministic Zero-Context Fast Path (0 LLM calls when unauthorized/no match)
     │    └─ Standard & Streaming (SSE) Grounded Generation with Verified [n] Citations
     │
-    └─ Day 4: SupportAgentService (Tool Calling + Deterministic Validation + HITL)
-         ├─ Bounded Multi-Step Tool Loop (MaxToolIterations, MaxToolCallsPerTurn)
-         ├─ AIFunctionFactory Tool Catalog (no tenantId exposed to LLM!)
-         ├─ Deterministic RBAC & Argument Validation BEFORE every side effect
-         ├─ Human-in-the-Loop Approval Store (high-value refunds >= $500, API key revocation)
-         └─ Atomic Per-Entity Locking & Optional Four-Eyes Policy
+    ├─ Day 4: SupportAgentService (Tool Calling + Deterministic Validation + HITL)
+    │    ├─ Bounded Multi-Step Tool Loop (MaxToolIterations, MaxToolCallsPerTurn)
+    │    ├─ AIFunctionFactory Tool Catalog (no tenantId exposed to LLM!)
+    │    ├─ Deterministic RBAC & Argument Validation BEFORE every side effect
+    │    ├─ Human-in-the-Loop Approval Store (high-value refunds >= $500, API key revocation)
+    │    └─ Atomic Per-Entity Locking & Optional Four-Eyes Policy
+    │
+    └─ Day 5: TenantCopilot.McpServer (Official ModelContextProtocol C# SDK, stdio)
+         ├─ 8 MCP Tools (RAG, Invoices, Refunds, Key Revocation, Approvals, Usage)
+         ├─ 3 MCP Resources (tenantcopilot://tenant/profile|documents|approvals/pending)
+         ├─ 2 MCP Prompts (triage_support_ticket, investigate_refund_request)
+         └─ Server-Pinned Tenant/RBAC Identity + Logs Routed Strictly to stderr
     │
     ▼
 Microsoft.Extensions.AI Pipeline (ChatClientBuilder)
@@ -87,6 +93,35 @@ Sample knowledge base documents live in `samples/kb/`.
 | `POST` | `/api/agent/approvals/{approvalId}/reject` | RBAC-protected rejection with zero side effects |
 | `GET` | `/api/agent/invoices/{invoiceId}` | Fetch tenant-scoped invoice status and refund balance |
 | `GET` | `/api/agent/api-keys` | List tenant API keys (`security` or `admin` role required) |
+
+## Day 5 Standalone C# MCP Server (`ModelContextProtocol` SDK)
+
+`src/TenantCopilot.McpServer` exposes TenantCopilot's multi-tenant RAG, RBAC, and HITL engines over the official **Model Context Protocol (`stdio` JSON-RPC)** so Claude Desktop, Cursor, VS Code, or any MCP-compatible host can call them directly.
+
+- **Security:** `tenantId` and `userRoles` are **never** exposed as tool arguments. Identity is pinned server-side via `McpTenant` config or `TENANTCOPILOT_TENANT_ID` / `TENANTCOPILOT_USER_ID` / `TENANTCOPILOT_USER_ROLES`.
+- **Logging:** Console logs are routed strictly to `stderr` (`LogToStandardErrorThreshold = LogLevel.Trace`) so `stdout` stays clean JSON-RPC.
+- **Sample client config:** [claude_desktop_config.json](samples/mcp/claude_desktop_config.json)
+
+| Type | Identifier | Purpose |
+| --- | --- | --- |
+| Tool | `search_knowledge_base` | Hybrid vector + BM25 search scoped to active tenant & roles |
+| Tool | `query_knowledge_base` | Grounded answer with verified `[n]` citations |
+| Tool | `get_invoice_status` | Read tenant-scoped invoice balance and refund status |
+| Tool | `request_refund` | RBAC-gated refund (`>= $500` pauses for HITL approval) |
+| Tool | `request_api_key_revocation` | RBAC-gated API key revocation (HITL approval required) |
+| Tool | `list_pending_approvals` | List tenant-scoped HITL approvals |
+| Tool | `decide_approval` | Atomic RBAC-checked approve/reject execution |
+| Tool | `get_tenant_usage` | Token usage, latency, and estimated USD cost |
+| Resource | `tenantcopilot://tenant/profile` | Server-pinned tenant identity, roles & HITL thresholds |
+| Resource | `tenantcopilot://tenant/documents` | Authorized documents visible to active tenant + roles |
+| Resource | `tenantcopilot://tenant/approvals/pending` | Pending HITL approval queue |
+| Prompt | `triage_support_ticket` | Structured triage prompt with `<user_input>` delimiter |
+| Prompt | `investigate_refund_request` | Guided invoice + policy + HITL refund runbook prompt |
+
+Run manually over `stdio`:
+```powershell
+dotnet run --project src/TenantCopilot.McpServer
+```
 
 ## Live Qdrant Verification (Docker)
 
@@ -148,6 +183,6 @@ Set `Ai:Fallback:Provider`, `Ai:Fallback:Model`, and `Ai:Fallback:Endpoint` via 
 - [x] **Day 1:** `Microsoft.Extensions.AI` pipeline (`IChatClient`, `DelegatingChatClient` metering & failover, structured outputs, streaming SSE, deterministic guardrails, xUnit tests)
 - [x] **Day 2–3:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator` metering, markdown-aware chunking, Okapi BM25 + Cosine + weighted RRF, fail-closed tenant/role pre-filters, content-hash idempotent ingestion, RBAC write/delete protection, batch/file upload, streaming RAG SSE, live Qdrant opt-in integration suite & sample KB)
 - [x] **Day 4:** Agents, Tool Calling, deterministic policy validation & Human-in-the-Loop approval workflow
-- [ ] **Day 5:** Custom C# MCP Server (`ModelContextProtocol` SDK)
+- [x] **Day 5:** Custom C# MCP Server (`ModelContextProtocol` SDK — tools, resources, prompts over `stdio`, JSON-RPC protocol tests)
 - [ ] **Day 6:** Automated AI Evals (`xUnit` + golden dataset), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard
 - [ ] **Day 7:** Production README + Senior `.NET AI` System Design & Mock Interview

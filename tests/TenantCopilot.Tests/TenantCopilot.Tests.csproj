@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\TenantCopilot.Api\TenantCopilot.Api.csproj" />
     <ProjectReference Include="..\..\src\TenantCopilot.Core\TenantCopilot.Core.csproj" />
+    <ProjectReference Include="..\..\src\TenantCopilot.McpServer\TenantCopilot.McpServer.csproj" />
   </ItemGroup>
 
 </Project>

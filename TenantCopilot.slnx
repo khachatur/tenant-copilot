@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/TenantCopilot.Api/TenantCopilot.Api.csproj" />
     <Project Path="src/TenantCopilot.Core/TenantCopilot.Core.csproj" />
+    <Project Path="src/TenantCopilot.McpServer/TenantCopilot.McpServer.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/TenantCopilot.Tests/TenantCopilot.Tests.csproj" />
