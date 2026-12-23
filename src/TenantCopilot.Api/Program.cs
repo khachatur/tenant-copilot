@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using TenantCopilot.Core;
 using TenantCopilot.Core.Middleware;
@@ -122,9 +123,106 @@ app.MapPost("/api/rag/documents", async (
         return Results.BadRequest(new { error = "Title and Content are required." });
     }
 
-    var result = await ragService.IngestAsync(request, ct);
-    return Results.Ok(result);
+    try
+    {
+        var result = await ragService.IngestAsync(request, ct);
+        return Results.Ok(result);
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
+    }
 });
+
+app.MapPost("/api/rag/documents/batch", async (
+    BatchIngestRequest request,
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    if (request.Documents is null || request.Documents.Count == 0)
+    {
+        return Results.BadRequest(new { error = "Documents collection must not be empty." });
+    }
+
+    try
+    {
+        var result = await ragService.IngestBatchAsync(request, ct);
+        return Results.Ok(result);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/rag/documents/upload", async (
+    IFormFile file,
+    [FromForm] string? title,
+    [FromForm] string? documentId,
+    [FromForm] string? allowedRoles,
+    [FromForm] string? tags,
+    [FromForm] string? source,
+    IOptions<RagOptions> ragOptions,
+    RagService ragService,
+    CancellationToken ct) =>
+{
+    if (file is null || file.Length == 0)
+    {
+        return Results.BadRequest(new { error = "A non-empty file is required." });
+    }
+
+    var maxBytes = ragOptions.Value.Ingestion.MaxUploadBytes;
+    if (file.Length > maxBytes)
+    {
+        return Results.BadRequest(new { error = $"File size exceeds maximum allowed limit ({maxBytes} bytes)." });
+    }
+
+    var extension = Path.GetExtension(file.FileName).ToLowerInvariant();
+    string[] allowedExtensions = [".md", ".txt", ".json", ".csv"];
+    if (!allowedExtensions.Contains(extension, StringComparer.Ordinal))
+    {
+        return Results.BadRequest(new { error = $"Unsupported file extension '{extension}'. Allowed: .md, .txt, .json, .csv." });
+    }
+
+    using var reader = new StreamReader(file.OpenReadStream());
+    var content = await reader.ReadToEndAsync(ct);
+    if (string.IsNullOrWhiteSpace(content))
+    {
+        return Results.BadRequest(new { error = "Uploaded file is empty." });
+    }
+
+    var parsedRoles = string.IsNullOrWhiteSpace(allowedRoles)
+        ? null
+        : allowedRoles.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    var parsedTags = string.IsNullOrWhiteSpace(tags)
+        ? null
+        : tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    var effectiveTitle = string.IsNullOrWhiteSpace(title)
+        ? Path.GetFileNameWithoutExtension(file.FileName)
+        : title.Trim();
+    var effectiveSource = string.IsNullOrWhiteSpace(source)
+        ? file.FileName
+        : source.Trim();
+
+    try
+    {
+        var result = await ragService.IngestAsync(
+            new IngestDocumentRequest(
+                Title: effectiveTitle,
+                Content: content,
+                DocumentId: documentId,
+                AllowedRoles: parsedRoles,
+                Source: effectiveSource,
+                Tags: parsedTags),
+            ct);
+        return Results.Ok(result);
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
+    }
+}).DisableAntiforgery();
 
 app.MapGet("/api/rag/documents", async (
     RagService ragService,
@@ -144,8 +242,15 @@ app.MapDelete("/api/rag/documents/{documentId}", async (
         return Results.BadRequest(new { error = "documentId is required." });
     }
 
-    await ragService.DeleteDocumentAsync(documentId, ct);
-    return Results.NoContent();
+    try
+    {
+        await ragService.DeleteDocumentAsync(documentId, ct);
+        return Results.NoContent();
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
+    }
 });
 
 app.MapPost("/api/rag/search", async (
@@ -174,6 +279,60 @@ app.MapPost("/api/rag/query", async (
 
     var result = await ragService.QueryAsync(request, ct);
     return Results.Ok(result);
+});
+
+app.MapPost("/api/rag/query/stream", async (
+    RagQueryRequest request,
+    RagService ragService,
+    HttpContext httpContext,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Question))
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "Question is required." }, ct);
+        return;
+    }
+
+    httpContext.Response.ContentType = "text/event-stream; charset=utf-8";
+    httpContext.Response.Headers.CacheControl = "no-cache";
+    httpContext.Response.Headers.Connection = "keep-alive";
+
+    await foreach (var evt in ragService.StreamQueryAsync(request, ct))
+    {
+        if (evt.EventType == "metadata")
+        {
+            var metaJson = JsonSerializer.Serialize(new
+            {
+                grounded = evt.Grounded,
+                retrievedChunks = evt.RetrievedChunks,
+                citations = evt.Citations,
+                promptVersion = evt.PromptVersion,
+                tenantId = evt.TenantId,
+                effectiveRoles = evt.EffectiveRoles
+            });
+            await httpContext.Response.WriteAsync($"event: metadata\ndata: {metaJson}\n\n", ct);
+        }
+        else if (evt.EventType == "delta")
+        {
+            var deltaJson = JsonSerializer.Serialize(new { delta = evt.Delta });
+            await httpContext.Response.WriteAsync($"data: {deltaJson}\n\n", ct);
+        }
+        else if (evt.EventType == "done")
+        {
+            var doneJson = JsonSerializer.Serialize(new
+            {
+                grounded = evt.Grounded,
+                citationIndicesUsed = evt.CitationIndicesUsed,
+                modelUsed = evt.ModelUsed,
+                usedFallback = evt.UsedFallback,
+                latencyMs = evt.LatencyMs
+            });
+            await httpContext.Response.WriteAsync($"event: done\ndata: {doneJson}\n\n", ct);
+        }
+
+        await httpContext.Response.Body.FlushAsync(ct);
+    }
 });
 
 app.MapGet("/api/usage/{tenantId}", (string tenantId, IUsageTracker usageTracker) =>

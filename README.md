@@ -2,7 +2,7 @@
 
 A production-oriented `.NET 10` AI engineering starter built as both a **Senior .NET AI Engineer portfolio showcase** and the reusable technical foundation for a **multi-tenant B2B AI SaaS**.
 
-## Architecture (Day 1 + Day 2)
+## Architecture (Day 1 + Day 2–3)
 
 ```text
 HTTP Request (X-Tenant-Id / X-User-Id / X-User-Roles)
@@ -15,15 +15,18 @@ Tenant Context Middleware (AsyncLocal<TenantContext>)
     │    ├─ Structured Output: GetResponseAsync<TicketTriageResult>
     │    └─ Deterministic Post-LLM Guardrails (confidence, Critical, Security escalation)
     │
-    └─ Day 2: RagService (Multi-Tenant Hybrid RAG + RBAC)
+    └─ Day 2–3: RagService (Multi-Tenant Hybrid RAG + RBAC)
          ├─ MarkdownAwareTextChunker (headings, overlap, deterministic point IDs)
+         ├─ Document Fingerprinting (SHA-256 skip unchanged re-embeddings -> cost optimization)
+         ├─ RBAC Write/Delete Protection (403 Forbidden for unauthorized roles in same tenant)
+         ├─ Batch & File Upload Ingestion (.md/.txt/.json/.csv, per-item error isolation)
          ├─ IEmbeddingGenerator Pipeline (UsageMeteringEmbeddingGenerator -> Mock | Gemini | OpenAI | Ollama)
          ├─ IVectorStore (InMemory | Qdrant HTTP REST API)
-         │    └─ Mandatory Pre-Filters: tenant_id + fail-closed allowed_roles (+ tags/document_id)
+         │    └─ Mandatory Pre-Filters: tenant_id + fail-closed allowed_roles (+ tags/document_id/sourcePrefix)
          ├─ Parallel Dense (Cosine) + Lexical (Okapi BM25) Retrieval
-         ├─ Weighted Reciprocal Rank Fusion (RRF) + Noise Filtering
+         ├─ Weighted Reciprocal Rank Fusion (RRF) + Context-Window Budget Packing
          ├─ Deterministic Zero-Context Fast Path (0 LLM calls when unauthorized/no match)
-         └─ Grounded Generation with <retrieved_context> & Verified [n] Citations
+         └─ Standard & Streaming (SSE) Grounded Generation with Verified [n] Citations
     │
     ▼
 Microsoft.Extensions.AI Pipeline (ChatClientBuilder)
@@ -40,7 +43,7 @@ By default `appsettings.json` uses:
 - `Rag:Embeddings:Provider = "Mock"` (`DeterministicHashEmbeddingGenerator`)
 - `Rag:VectorStore:Provider = "InMemory"` (same strict tenant + RBAC pre-filtering semantics as Qdrant)
 
-Every Day 1 and Day 2 endpoint works out-of-the-box:
+Every Day 1 and Day 2–3 endpoint works out-of-the-box:
 
 ```powershell
 dotnet run --project src/TenantCopilot.Api
@@ -52,14 +55,38 @@ Then run requests from `src/TenantCopilot.Api/TenantCopilot.Api.http` or execute
 dotnet test
 ```
 
-## Day 2 Configuration: Qdrant & Real Embeddings
+## Day 2–3 RAG Endpoints
 
-### Start Qdrant Locally via Docker Compose
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/rag/documents` | Ingest / update a single document (content-hash skip if unchanged, `403` on unauthorized overwrite) |
+| `POST` | `/api/rag/documents/batch` | Batch ingest with per-item error isolation and skipped-count tracking |
+| `POST` | `/api/rag/documents/upload` | Multipart file upload (`.md`, `.txt`, `.json`, `.csv`, max 2 MB) |
+| `GET` | `/api/rag/documents` | List documents visible to active tenant + roles |
+| `DELETE` | `/api/rag/documents/{documentId}` | RBAC-protected tenant-scoped delete (`403` if unauthorized, `204` otherwise) |
+| `POST` | `/api/rag/search` | Hybrid search (Cosine + BM25 + RRF) with optional `tags`, `documentId`, `sourcePrefix` filters |
+| `POST` | `/api/rag/query` | Grounded RAG answer with verified `[n]` citations |
+| `POST` | `/api/rag/query/stream` | Streaming grounded RAG over SSE (`event: metadata`, `data: {"delta":...}`, `event: done`) |
+
+Sample knowledge base documents live in `samples/kb/`.
+
+## Live Qdrant Verification (Docker)
+
+Once Docker Desktop is running, run:
+
 ```powershell
-docker compose up -d qdrant
+./scripts/verify-qdrant.ps1
 ```
 
-Switch `Rag:VectorStore:Provider` to `"Qdrant"` in `appsettings.Local.json` or via `dotnet user-secrets`:
+Or manually:
+
+```powershell
+docker compose up -d qdrant
+$env:RUN_LIVE_QDRANT_TESTS="true"
+dotnet test --filter "FullyQualifiedName~QdrantLiveIntegrationTests"
+```
+
+To point the API at Qdrant:
 ```powershell
 cd src/TenantCopilot.Api
 dotnet user-secrets set "Rag:VectorStore:Provider" "Qdrant"
@@ -101,8 +128,7 @@ Set `Ai:Fallback:Provider`, `Ai:Fallback:Model`, and `Ai:Fallback:Endpoint` via 
 ## 7-Day Sprint Roadmap
 
 - [x] **Day 1:** `Microsoft.Extensions.AI` pipeline (`IChatClient`, `DelegatingChatClient` metering & failover, structured outputs, streaming SSE, deterministic guardrails, xUnit tests)
-- [x] **Day 2:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator` metering, markdown-aware chunking, Okapi BM25 + Cosine + weighted RRF, fail-closed tenant/role pre-filters, zero-context fast path, verified `[n]` citations)
-- [ ] **Day 3:** RAG ingestion enhancements, live Qdrant verification & retrieval tuning
+- [x] **Day 2–3:** Multi-Tenant Hybrid RAG + Qdrant + RBAC (`IEmbeddingGenerator` metering, markdown-aware chunking, Okapi BM25 + Cosine + weighted RRF, fail-closed tenant/role pre-filters, content-hash idempotent ingestion, RBAC write/delete protection, batch/file upload, streaming RAG SSE, live Qdrant opt-in integration suite & sample KB)
 - [ ] **Day 4–5:** Agents, Tool Calling & custom C# MCP Server (`ModelContextProtocol` SDK, HITL)
 - [ ] **Day 6:** Automated AI Evals (`xUnit` + golden dataset), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard
 - [ ] **Day 7:** Production README + Senior `.NET AI` System Design & Mock Interview

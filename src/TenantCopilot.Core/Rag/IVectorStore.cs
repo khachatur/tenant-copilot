@@ -28,6 +28,11 @@ public interface IVectorStore
         string tenantId,
         IReadOnlyCollection<string> userRoles,
         CancellationToken cancellationToken = default);
+
+    Task<DocumentAccessInfo?> GetDocumentAccessInfoAsync(
+        string tenantId,
+        string documentId,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>

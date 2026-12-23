@@ -167,6 +167,39 @@ public sealed class InMemoryVectorStore : IVectorStore
         return Task.FromResult(docs);
     }
 
+    public Task<DocumentAccessInfo?> GetDocumentAccessInfoAsync(
+        string tenantId,
+        string documentId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        RbacPolicy.ValidateTenantId(tenantId);
+
+        if (string.IsNullOrWhiteSpace(documentId))
+        {
+            return Task.FromResult<DocumentAccessInfo?>(null);
+        }
+
+        var matching = _chunks.Values
+            .Where(c =>
+                string.Equals(c.TenantId, tenantId, StringComparison.Ordinal) &&
+                string.Equals(c.DocumentId, documentId, StringComparison.Ordinal))
+            .OrderBy(c => c.ChunkIndex)
+            .ToList();
+
+        if (matching.Count == 0)
+        {
+            return Task.FromResult<DocumentAccessInfo?>(null);
+        }
+
+        var first = matching[0];
+        return Task.FromResult<DocumentAccessInfo?>(new DocumentAccessInfo(
+            DocumentId: first.DocumentId,
+            AllowedRoles: first.AllowedRoles,
+            DocumentFingerprint: first.DocumentFingerprint,
+            ChunkCount: matching.Count));
+    }
+
     private List<DocumentChunkRecord> GetAuthorizedChunks(RetrievalFilter filter)
     {
         var normalizedRoles = RbacPolicy.NormalizeRoles(filter.UserRoles);
@@ -176,6 +209,7 @@ public sealed class InMemoryVectorStore : IVectorStore
         }
 
         var normalizedTags = RbacPolicy.NormalizeRoles(filter.Tags);
+        var sourcePrefix = string.IsNullOrWhiteSpace(filter.SourcePrefix) ? null : filter.SourcePrefix.Trim();
 
         return _chunks.Values
             .Where(c =>
@@ -192,6 +226,13 @@ public sealed class InMemoryVectorStore : IVectorStore
 
                 if (!string.IsNullOrWhiteSpace(filter.DocumentId) &&
                     !string.Equals(c.DocumentId, filter.DocumentId, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                if (sourcePrefix is not null &&
+                    (string.IsNullOrWhiteSpace(c.Source) ||
+                     !c.Source.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)))
                 {
                     return false;
                 }

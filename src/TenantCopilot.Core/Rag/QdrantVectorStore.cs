@@ -203,7 +203,8 @@ public sealed class QdrantVectorStore : IVectorStore, IDisposable
                     ["tags"] = RbacPolicy.NormalizeRoles(c.Tags),
                     ["uploaded_by"] = c.UploadedBy,
                     ["created_at_utc"] = c.CreatedAtUtc.ToString("O"),
-                    ["content_hash"] = c.ContentHash
+                    ["content_hash"] = c.ContentHash,
+                    ["document_fingerprint"] = c.DocumentFingerprint
                 }
             };
         }).ToList();
@@ -264,10 +265,11 @@ public sealed class QdrantVectorStore : IVectorStore, IDisposable
         await EnsureCollectionAsync(cancellationToken);
 
         var qdrantFilter = BuildQdrantFilter(filter, normalizedRoles);
+        var hasSourcePrefix = !string.IsNullOrWhiteSpace(filter.SourcePrefix);
         var body = new
         {
             vector = queryVector.ToArray(),
-            limit = topK,
+            limit = hasSourcePrefix ? Math.Max(topK * 3, 20) : topK,
             filter = qdrantFilter,
             with_payload = true,
             with_vector = false
@@ -287,13 +289,25 @@ public sealed class QdrantVectorStore : IVectorStore, IDisposable
             return [];
         }
 
+        var sourcePrefix = hasSourcePrefix ? filter.SourcePrefix!.Trim() : null;
         var results = new List<ScoredChunk>(envelope.Result.Count);
         foreach (var point in envelope.Result)
         {
             var record = MapToChunkRecord(point.Id, point.Payload);
-            if (record is not null && point.Score > 0)
+            if (record is null || point.Score <= 0)
             {
-                results.Add(new ScoredChunk(record, Math.Round(point.Score, 6)));
+                continue;
+            }
+
+            if (sourcePrefix is not null && !MatchesSourcePrefix(record.Source, sourcePrefix))
+            {
+                continue;
+            }
+
+            results.Add(new ScoredChunk(record, Math.Round(point.Score, 6)));
+            if (results.Count >= topK)
+            {
+                break;
             }
         }
 
@@ -354,14 +368,22 @@ public sealed class QdrantVectorStore : IVectorStore, IDisposable
             return [];
         }
 
+        var sourcePrefix = string.IsNullOrWhiteSpace(filter.SourcePrefix) ? null : filter.SourcePrefix.Trim();
         var candidates = new List<DocumentChunkRecord>(points.Count);
         foreach (var point in points)
         {
             var record = MapToChunkRecord(point.Id, point.Payload);
-            if (record is not null)
+            if (record is null)
             {
-                candidates.Add(record);
+                continue;
             }
+
+            if (sourcePrefix is not null && !MatchesSourcePrefix(record.Source, sourcePrefix))
+            {
+                continue;
+            }
+
+            candidates.Add(record);
         }
 
         return Bm25Scorer.Rank(query, candidates, topK);
@@ -445,6 +467,62 @@ public sealed class QdrantVectorStore : IVectorStore, IDisposable
             .ToList();
     }
 
+    public async Task<DocumentAccessInfo?> GetDocumentAccessInfoAsync(
+        string tenantId,
+        string documentId,
+        CancellationToken cancellationToken = default)
+    {
+        RbacPolicy.ValidateTenantId(tenantId);
+        if (string.IsNullOrWhiteSpace(documentId))
+        {
+            return null;
+        }
+
+        await EnsureCollectionAsync(cancellationToken);
+
+        var body = new
+        {
+            filter = new
+            {
+                must = new object[]
+                {
+                    new { key = "tenant_id", match = new { value = tenantId } },
+                    new { key = "document_id", match = new { value = documentId } }
+                }
+            },
+            limit = 250,
+            with_payload = true,
+            with_vector = false
+        };
+
+        var escaped = Uri.EscapeDataString(_collectionName);
+        using var response = await _httpClient.PostAsJsonAsync(
+            $"collections/{escaped}/points/scroll",
+            body,
+            JsonOptions,
+            cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        var envelope = await response.Content.ReadFromJsonAsync<QdrantScrollEnvelope>(JsonOptions, cancellationToken);
+        var points = envelope?.Result?.Points;
+        if (points is null || points.Count == 0)
+        {
+            return null;
+        }
+
+        var firstRecord = MapToChunkRecord(points[0].Id, points[0].Payload);
+        if (firstRecord is null)
+        {
+            return null;
+        }
+
+        return new DocumentAccessInfo(
+            DocumentId: firstRecord.DocumentId,
+            AllowedRoles: firstRecord.AllowedRoles,
+            DocumentFingerprint: firstRecord.DocumentFingerprint,
+            ChunkCount: points.Count);
+    }
+
     public static object BuildQdrantFilter(RetrievalFilter filter, IReadOnlyList<string> normalizedRoles) =>
         new { must = BuildMustConditions(filter, normalizedRoles) };
 
@@ -508,8 +586,13 @@ public sealed class QdrantVectorStore : IVectorStore, IDisposable
             UploadedBy: GetString(payload, "uploaded_by") ?? string.Empty,
             CreatedAtUtc: createdAt,
             ContentHash: GetString(payload, "content_hash") ?? string.Empty,
-            Vector: []);
+            Vector: [],
+            DocumentFingerprint: GetString(payload, "document_fingerprint"));
     }
+
+    private static bool MatchesSourcePrefix(string? source, string prefix) =>
+        !string.IsNullOrWhiteSpace(source) &&
+        source.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
 
     private static string? GetString(Dictionary<string, JsonElement> payload, string key) =>
         payload.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.String

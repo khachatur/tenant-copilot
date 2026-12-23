@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
@@ -13,14 +16,18 @@ namespace TenantCopilot.Core.Services;
 /// <summary>
 /// Orchestrates Multi-Tenant Hybrid RAG:
 /// - Reads TenantId, UserId, and Roles strictly from <see cref="ITenantContextAccessor"/>.
+/// - Enforces RBAC on read, overwrite, and delete operations (fail-closed).
+/// - Uses deterministic document fingerprinting to skip unchanged re-embeddings (cost optimization).
 /// - Runs dense vector + BM25 lexical retrieval in parallel with mandatory tenant/RBAC filters.
-/// - Fuses results via weighted Reciprocal Rank Fusion (RRF).
+/// - Fuses results via weighted Reciprocal Rank Fusion (RRF) and packs hits within a context budget.
 /// - Short-circuits without calling the LLM when no authorized context is retrieved.
-/// - Validates inline [n] citations deterministically after generation.
+/// - Supports both standard and streaming grounded answers with verified inline [n] citations.
 /// </summary>
 public sealed partial class RagService
 {
     public const string NoAuthorizedContextModel = "none (no-authorized-context)";
+    public const string NoAuthorizedContextMessage =
+        "I could not find any authorized documents in your tenant knowledge base matching this question.";
 
     private readonly IDocumentChunker _chunker;
     private readonly IEmbeddingGenerator<string, Embedding<float>> _embeddingGenerator;
@@ -53,6 +60,7 @@ public sealed partial class RagService
         CancellationToken cancellationToken = default)
     {
         var tenant = RequireTenantContext();
+        var effectiveRoles = RbacPolicy.NormalizeRoles(tenant.Roles);
         if (string.IsNullOrWhiteSpace(request.Title))
         {
             throw new ArgumentException("Title is required.", nameof(request));
@@ -74,7 +82,37 @@ public sealed partial class RagService
         }
 
         var tags = RbacPolicy.NormalizeRoles(request.Tags);
-        var chunks = _chunker.Chunk(request.Content, request.Title);
+        var normalizedTitle = request.Title.Trim();
+        var normalizedSource = string.IsNullOrWhiteSpace(request.Source) ? null : request.Source.Trim();
+        var normalizedContent = request.Content.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        var fingerprint = ComputeDocumentFingerprint(normalizedTitle, normalizedSource, allowedRoles, tags, normalizedContent);
+
+        var existing = await _vectorStore.GetDocumentAccessInfoAsync(tenant.TenantId, documentId, cancellationToken);
+        if (existing is not null)
+        {
+            if (!RbacPolicy.IsAuthorized(existing.AllowedRoles, effectiveRoles))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Caller roles are not authorized to overwrite document '{documentId}'.");
+            }
+
+            if (_ragOptions.Value.Ingestion.SkipUnchangedDocuments &&
+                string.Equals(existing.DocumentFingerprint, fingerprint, StringComparison.Ordinal))
+            {
+                return new IngestDocumentResponse(
+                    DocumentId: documentId,
+                    TenantId: tenant.TenantId,
+                    Title: normalizedTitle,
+                    ChunksIndexed: existing.ChunkCount,
+                    AllowedRoles: existing.AllowedRoles,
+                    Tags: tags,
+                    VectorStoreProvider: _vectorStore.ProviderName,
+                    EmbeddingModel: _ragOptions.Value.Embeddings.Model,
+                    Skipped: true);
+            }
+        }
+
+        var chunks = _chunker.Chunk(normalizedContent, normalizedTitle);
         if (chunks.Count == 0)
         {
             throw new ArgumentException("Document content produced zero indexable chunks.", nameof(request));
@@ -82,8 +120,8 @@ public sealed partial class RagService
 
         var textsToEmbed = chunks
             .Select(c => string.IsNullOrWhiteSpace(c.SectionTitle)
-                ? $"{request.Title}\n{c.Content}"
-                : $"{request.Title} - {c.SectionTitle}\n{c.Content}")
+                ? $"{normalizedTitle}\n{c.Content}"
+                : $"{normalizedTitle} - {c.SectionTitle}\n{c.Content}")
             .ToList();
 
         var embeddings = await _embeddingGenerator.GenerateAsync(textsToEmbed, cancellationToken: cancellationToken);
@@ -94,9 +132,9 @@ public sealed partial class RagService
                 PointId: MarkdownAwareTextChunker.CreateDeterministicPointId(tenant.TenantId, documentId, chunk.ChunkIndex),
                 TenantId: tenant.TenantId,
                 DocumentId: documentId,
-                Title: request.Title.Trim(),
+                Title: normalizedTitle,
                 SectionTitle: chunk.SectionTitle,
-                Source: string.IsNullOrWhiteSpace(request.Source) ? null : request.Source.Trim(),
+                Source: normalizedSource,
                 ChunkIndex: chunk.ChunkIndex,
                 TotalChunks: chunks.Count,
                 Content: chunk.Content,
@@ -105,7 +143,8 @@ public sealed partial class RagService
                 UploadedBy: tenant.UserId,
                 CreatedAtUtc: now,
                 ContentHash: chunk.ContentHash,
-                Vector: embeddings[idx].Vector.ToArray()))
+                Vector: embeddings[idx].Vector.ToArray(),
+                DocumentFingerprint: fingerprint))
             .ToList();
 
         // Delete existing chunks for (tenantId, documentId) before upserting so shrunk documents never leave stale chunks.
@@ -115,12 +154,81 @@ public sealed partial class RagService
         return new IngestDocumentResponse(
             DocumentId: documentId,
             TenantId: tenant.TenantId,
-            Title: request.Title.Trim(),
+            Title: normalizedTitle,
             ChunksIndexed: records.Count,
             AllowedRoles: allowedRoles,
             Tags: tags,
             VectorStoreProvider: _vectorStore.ProviderName,
-            EmbeddingModel: embeddings.FirstOrDefault()?.ModelId ?? _ragOptions.Value.Embeddings.Model);
+            EmbeddingModel: embeddings.FirstOrDefault()?.ModelId ?? _ragOptions.Value.Embeddings.Model,
+            Skipped: false);
+    }
+
+    public async Task<BatchIngestResponse> IngestBatchAsync(
+        BatchIngestRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var tenant = RequireTenantContext();
+        if (request.Documents is null || request.Documents.Count == 0)
+        {
+            throw new ArgumentException("At least one document is required for batch ingestion.", nameof(request));
+        }
+
+        var maxBatchSize = Math.Max(1, _ragOptions.Value.Ingestion.MaxBatchSize);
+        if (request.Documents.Count > maxBatchSize)
+        {
+            throw new ArgumentException(
+                $"Batch size {request.Documents.Count} exceeds maximum allowed size {maxBatchSize}.",
+                nameof(request));
+        }
+
+        var results = new List<BatchIngestItemResult>(request.Documents.Count);
+        var indexed = 0;
+        var skipped = 0;
+        var failed = 0;
+
+        foreach (var doc in request.Documents)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var outcome = await IngestAsync(doc, cancellationToken);
+                if (outcome.Skipped)
+                {
+                    skipped++;
+                }
+                else
+                {
+                    indexed++;
+                }
+
+                results.Add(new BatchIngestItemResult(
+                    DocumentId: outcome.DocumentId,
+                    Title: outcome.Title,
+                    Success: true,
+                    Skipped: outcome.Skipped,
+                    ChunksIndexed: outcome.ChunksIndexed,
+                    Error: null));
+            }
+            catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+            {
+                failed++;
+                results.Add(new BatchIngestItemResult(
+                    DocumentId: doc.DocumentId,
+                    Title: doc.Title ?? string.Empty,
+                    Success: false,
+                    Skipped: false,
+                    ChunksIndexed: 0,
+                    Error: ex.Message));
+            }
+        }
+
+        return new BatchIngestResponse(
+            TenantId: tenant.TenantId,
+            TotalRequested: request.Documents.Count,
+            IndexedCount: indexed,
+            SkippedCount: skipped,
+            FailedCount: failed,
+            Results: results);
     }
 
     public async Task<RagSearchResponse> SearchAsync(
@@ -141,6 +249,7 @@ public sealed partial class RagService
             request.TopK,
             request.Tags,
             request.DocumentId,
+            request.SourcePrefix,
             cancellationToken);
 
         var items = hits.Select(h => new RagSearchResultItem(
@@ -177,21 +286,24 @@ public sealed partial class RagService
         }
 
         var sw = Stopwatch.StartNew();
-        var hits = await RetrieveHybridAsync(
+        var retrievedHits = await RetrieveHybridAsync(
             tenant.TenantId,
             effectiveRoles,
             request.Question,
             request.TopK,
             request.Tags,
             request.DocumentId,
+            request.SourcePrefix,
             cancellationToken);
+
+        var hits = PackContextHits(retrievedHits, _ragOptions.Value.Search.MaxContextChars);
 
         // Deterministic Zero-Context Fast Path: avoid hallucination and LLM spend when no authorized chunks exist.
         if (hits.Count == 0)
         {
             sw.Stop();
             return new RagQueryResponse(
-                Answer: "I could not find any authorized documents in your tenant knowledge base matching this question.",
+                Answer: NoAuthorizedContextMessage,
                 Grounded: false,
                 Citations: [],
                 RetrievedChunks: 0,
@@ -246,6 +358,115 @@ public sealed partial class RagService
             EffectiveRoles: effectiveRoles);
     }
 
+    public async IAsyncEnumerable<RagStreamEvent> StreamQueryAsync(
+        RagQueryRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var tenant = RequireTenantContext();
+        var effectiveRoles = RbacPolicy.NormalizeRoles(tenant.Roles);
+        if (string.IsNullOrWhiteSpace(request.Question))
+        {
+            throw new ArgumentException("Question is required.", nameof(request));
+        }
+
+        var sw = Stopwatch.StartNew();
+        var retrievedHits = await RetrieveHybridAsync(
+            tenant.TenantId,
+            effectiveRoles,
+            request.Question,
+            request.TopK,
+            request.Tags,
+            request.DocumentId,
+            request.SourcePrefix,
+            cancellationToken);
+
+        var hits = PackContextHits(retrievedHits, _ragOptions.Value.Search.MaxContextChars);
+
+        // Zero-Context Fast Path in streaming mode: zero LLM calls.
+        if (hits.Count == 0)
+        {
+            sw.Stop();
+            yield return new RagStreamEvent(
+                EventType: "metadata",
+                Grounded: false,
+                RetrievedChunks: 0,
+                Citations: [],
+                PromptVersion: PromptRegistry.RagPromptVersion,
+                TenantId: tenant.TenantId,
+                EffectiveRoles: effectiveRoles);
+
+            yield return new RagStreamEvent(
+                EventType: "delta",
+                Delta: NoAuthorizedContextMessage);
+
+            yield return new RagStreamEvent(
+                EventType: "done",
+                Grounded: false,
+                CitationIndicesUsed: [],
+                ModelUsed: NoAuthorizedContextModel,
+                UsedFallback: false,
+                LatencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+
+            yield break;
+        }
+
+        var allCitations = BuildCitationsForHits(hits);
+        yield return new RagStreamEvent(
+            EventType: "metadata",
+            Grounded: true,
+            RetrievedChunks: hits.Count,
+            Citations: allCitations,
+            PromptVersion: PromptRegistry.RagPromptVersion,
+            TenantId: tenant.TenantId,
+            EffectiveRoles: effectiveRoles);
+
+        var messages = new List<ChatMessage>
+        {
+            new(ChatRole.System, PromptRegistry.RagSystemPrompt),
+            new(ChatRole.User, PromptRegistry.BuildRagUserPrompt(request.Question, hits))
+        };
+
+        var chatOptions = new ChatOptions
+        {
+            Temperature = _aiOptions.Value.Temperature,
+            MaxOutputTokens = _aiOptions.Value.MaxOutputTokens
+        };
+
+        var fullAnswer = new StringBuilder();
+        string? modelUsed = null;
+        var usedFallback = false;
+
+        await foreach (var update in _chatClient.GetStreamingResponseAsync(messages, chatOptions, cancellationToken))
+        {
+            modelUsed ??= update.ModelId;
+            if (update.AdditionalProperties is not null &&
+                update.AdditionalProperties.TryGetValue(UsageMeteringChatClient.UsedFallbackKey, out var fb) &&
+                fb is true)
+            {
+                usedFallback = true;
+            }
+
+            if (!string.IsNullOrEmpty(update.Text))
+            {
+                fullAnswer.Append(update.Text);
+                yield return new RagStreamEvent(
+                    EventType: "delta",
+                    Delta: update.Text);
+            }
+        }
+
+        sw.Stop();
+        var citedIndices = ExtractReferencedCitationIndices(fullAnswer.ToString(), hits.Count);
+
+        yield return new RagStreamEvent(
+            EventType: "done",
+            Grounded: true,
+            CitationIndicesUsed: citedIndices,
+            ModelUsed: modelUsed ?? _aiOptions.Value.Primary.Model,
+            UsedFallback: usedFallback,
+            LatencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+    }
+
     public Task<IReadOnlyList<DocumentSummary>> ListDocumentsAsync(CancellationToken cancellationToken = default)
     {
         var tenant = RequireTenantContext();
@@ -253,15 +474,86 @@ public sealed partial class RagService
         return _vectorStore.ListDocumentsAsync(tenant.TenantId, effectiveRoles, cancellationToken);
     }
 
-    public Task DeleteDocumentAsync(string documentId, CancellationToken cancellationToken = default)
+    public async Task DeleteDocumentAsync(string documentId, CancellationToken cancellationToken = default)
     {
         var tenant = RequireTenantContext();
+        var effectiveRoles = RbacPolicy.NormalizeRoles(tenant.Roles);
         if (string.IsNullOrWhiteSpace(documentId))
         {
             throw new ArgumentException("DocumentId is required.", nameof(documentId));
         }
 
-        return _vectorStore.DeleteDocumentAsync(tenant.TenantId, documentId.Trim(), cancellationToken);
+        var trimmedId = documentId.Trim();
+        var existing = await _vectorStore.GetDocumentAccessInfoAsync(tenant.TenantId, trimmedId, cancellationToken);
+        if (existing is null)
+        {
+            // Idempotent & preserves cross-tenant privacy (does not reveal if another tenant owns this ID).
+            return;
+        }
+
+        if (!RbacPolicy.IsAuthorized(existing.AllowedRoles, effectiveRoles))
+        {
+            throw new UnauthorizedAccessException(
+                $"Caller roles are not authorized to delete document '{trimmedId}'.");
+        }
+
+        await _vectorStore.DeleteDocumentAsync(tenant.TenantId, trimmedId, cancellationToken);
+    }
+
+    public static string ComputeDocumentFingerprint(
+        string title,
+        string? source,
+        IReadOnlyCollection<string> normalizedRoles,
+        IReadOnlyCollection<string> normalizedTags,
+        string normalizedContent)
+    {
+        var rolesPart = string.Join(',', normalizedRoles.OrderBy(r => r, StringComparer.Ordinal));
+        var tagsPart = string.Join(',', normalizedTags.OrderBy(t => t, StringComparer.Ordinal));
+        var canonical = $"{title}\0{source ?? string.Empty}\0{rolesPart}\0{tagsPart}\0{normalizedContent}";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexStringLower(hash);
+    }
+
+    public static IReadOnlyList<HybridSearchHit> PackContextHits(
+        IReadOnlyList<HybridSearchHit> hits,
+        int maxContextChars)
+    {
+        if (hits.Count == 0)
+        {
+            return [];
+        }
+
+        var budget = Math.Max(200, maxContextChars);
+        var packed = new List<HybridSearchHit>(hits.Count);
+        var usedChars = 0;
+
+        foreach (var hit in hits)
+        {
+            var chunkLength = hit.Chunk.Content.Length;
+            if (packed.Count == 0)
+            {
+                if (chunkLength > budget)
+                {
+                    var truncatedContent = hit.Chunk.Content[..budget].TrimEnd() + "...";
+                    packed.Add(hit with { Chunk = hit.Chunk with { Content = truncatedContent } });
+                    break;
+                }
+
+                packed.Add(hit);
+                usedChars += chunkLength;
+                continue;
+            }
+
+            if (usedChars + chunkLength > budget)
+            {
+                break;
+            }
+
+            packed.Add(hit);
+            usedChars += chunkLength;
+        }
+
+        return packed;
     }
 
     private async Task<IReadOnlyList<HybridSearchHit>> RetrieveHybridAsync(
@@ -271,6 +563,7 @@ public sealed partial class RagService
         int? requestedTopK,
         IReadOnlyList<string>? tags,
         string? documentId,
+        string? sourcePrefix,
         CancellationToken cancellationToken)
     {
         if (effectiveRoles.Count == 0)
@@ -287,7 +580,8 @@ public sealed partial class RagService
             TenantId: tenantId,
             UserRoles: effectiveRoles,
             Tags: RbacPolicy.NormalizeRoles(tags),
-            DocumentId: string.IsNullOrWhiteSpace(documentId) ? null : documentId.Trim());
+            DocumentId: string.IsNullOrWhiteSpace(documentId) ? null : documentId.Trim(),
+            SourcePrefix: string.IsNullOrWhiteSpace(sourcePrefix) ? null : sourcePrefix.Trim());
 
         var queryEmbedding = await _embeddingGenerator.GenerateAsync([query.Trim()], cancellationToken: cancellationToken);
         var queryVector = queryEmbedding[0].Vector;
@@ -307,15 +601,21 @@ public sealed partial class RagService
             minDenseScoreWhenNoLexicalMatch: searchConfig.MinDenseScoreWhenNoLexicalMatch);
     }
 
-    private static IReadOnlyList<RagCitation> ExtractVerifiedCitations(string answer, IReadOnlyList<HybridSearchHit> hits)
-    {
-        var referencedIndices = CitationMarkerRegex()
+    private static IReadOnlyList<RagCitation> BuildCitationsForHits(IReadOnlyList<HybridSearchHit> hits) =>
+        hits.Select((hit, i) => CreateCitation(i + 1, hit)).ToList();
+
+    private static IReadOnlyList<int> ExtractReferencedCitationIndices(string answer, int maxIndex) =>
+        CitationMarkerRegex()
             .Matches(answer)
             .Select(m => int.TryParse(m.Groups[1].Value, out var n) ? n : -1)
-            .Where(n => n >= 1 && n <= hits.Count)
+            .Where(n => n >= 1 && n <= maxIndex)
             .Distinct()
             .OrderBy(n => n)
             .ToList();
+
+    private static IReadOnlyList<RagCitation> ExtractVerifiedCitations(string answer, IReadOnlyList<HybridSearchHit> hits)
+    {
+        var referencedIndices = ExtractReferencedCitationIndices(answer, hits.Count);
 
         // If the LLM omitted inline markers despite grounded context, expose the retrieved sources deterministically.
         var targetIndices = referencedIndices.Count > 0
@@ -323,27 +623,28 @@ public sealed partial class RagService
             : Enumerable.Range(1, hits.Count).ToList();
 
         return targetIndices
-            .Select(idx =>
-            {
-                var hit = hits[idx - 1];
-                var snippet = hit.Chunk.Content.Length <= 240
-                    ? hit.Chunk.Content
-                    : hit.Chunk.Content[..240].TrimEnd() + "...";
-
-                return new RagCitation(
-                    Index: idx,
-                    DocumentId: hit.Chunk.DocumentId,
-                    Title: hit.Chunk.Title,
-                    SectionTitle: hit.Chunk.SectionTitle,
-                    Source: hit.Chunk.Source,
-                    ChunkIndex: hit.Chunk.ChunkIndex,
-                    Snippet: snippet,
-                    Score: hit.RrfScore,
-                    DenseScore: hit.DenseScore,
-                    LexicalScore: hit.LexicalScore,
-                    MatchedBy: hit.MatchedBy);
-            })
+            .Select(idx => CreateCitation(idx, hits[idx - 1]))
             .ToList();
+    }
+
+    private static RagCitation CreateCitation(int index, HybridSearchHit hit)
+    {
+        var snippet = hit.Chunk.Content.Length <= 240
+            ? hit.Chunk.Content
+            : hit.Chunk.Content[..240].TrimEnd() + "...";
+
+        return new RagCitation(
+            Index: index,
+            DocumentId: hit.Chunk.DocumentId,
+            Title: hit.Chunk.Title,
+            SectionTitle: hit.Chunk.SectionTitle,
+            Source: hit.Chunk.Source,
+            ChunkIndex: hit.Chunk.ChunkIndex,
+            Snippet: snippet,
+            Score: hit.RrfScore,
+            DenseScore: hit.DenseScore,
+            LexicalScore: hit.LexicalScore,
+            MatchedBy: hit.MatchedBy);
     }
 
     private TenantContext RequireTenantContext()

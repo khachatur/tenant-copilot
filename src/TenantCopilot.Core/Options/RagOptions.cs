@@ -11,6 +11,8 @@ public sealed class RagOptions
     public ChunkingConfig Chunking { get; set; } = new();
 
     public HybridSearchConfig Search { get; set; } = new();
+
+    public IngestionConfig Ingestion { get; set; } = new();
 }
 
 public sealed class EmbeddingConfig
@@ -70,4 +72,15 @@ public sealed class HybridSearchConfig
     public int RrfK { get; set; } = 60;
 
     public double MinDenseScoreWhenNoLexicalMatch { get; set; } = 0.15;
+
+    public int MaxContextChars { get; set; } = 6000;
+}
+
+public sealed class IngestionConfig
+{
+    public long MaxUploadBytes { get; set; } = 2_097_152;
+
+    public int MaxBatchSize { get; set; } = 50;
+
+    public bool SkipUnchangedDocuments { get; set; } = true;
 }

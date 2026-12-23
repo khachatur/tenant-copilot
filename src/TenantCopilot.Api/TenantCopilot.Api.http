@@ -40,39 +40,35 @@ X-Tenant-Id: acme-corp
   "message": "Summarize how Microsoft.Extensions.AI middleware works in 3 bullets."
 }
 
-### Day 2 RAG - Ingest public Acme runbook (visible to all roles in acme-corp)
-POST {{baseUrl}}/api/rag/documents
+### Day 2-3 RAG - Batch ingest public + finance-restricted documents (idempotent fingerprinting)
+POST {{baseUrl}}/api/rag/documents/batch
 Content-Type: application/json
 X-Tenant-Id: acme-corp
 X-User-Id: admin-1
-X-User-Roles: admin
+X-User-Roles: admin,finance
 
 {
-  "documentId": "runbook-quota",
-  "title": "API Rate Limit & Quota Runbook",
-  "source": "docs/runbooks/quota.md",
-  "allowedRoles": ["*"],
-  "tags": ["api", "operations"],
-  "content": "# Error ERR_QUOTA_429\n\nWhen a tenant exceeds their monthly API quota, requests return HTTP 429 with error code ERR_QUOTA_429.\n\n## Resolution\nIncrease the tenant burst limit in the admin console or upgrade the subscription tier."
+  "documents": [
+    {
+      "documentId": "runbook-quota",
+      "title": "API Rate Limit & Quota Runbook",
+      "source": "docs/runbooks/quota.md",
+      "allowedRoles": ["*"],
+      "tags": ["api", "operations"],
+      "content": "# Error ERR_QUOTA_429\n\nWhen a tenant exceeds their monthly API quota, requests return HTTP 429 with error code ERR_QUOTA_429.\n\n## Resolution\nIncrease the tenant burst limit in the admin console or upgrade the subscription tier."
+    },
+    {
+      "documentId": "finance-refund-policy",
+      "title": "Enterprise Refund Policy 2026",
+      "source": "docs/finance/refunds.md",
+      "allowedRoles": ["finance", "admin"],
+      "tags": ["finance", "refunds"],
+      "content": "# Refund Approval Thresholds\n\nInvoice refunds under $5,000 require finance manager approval within 2 business days. Code: INV-4421."
+    }
+  ]
 }
 
-### Day 2 RAG - Ingest Finance-only Acme policy (RBAC restricted)
-POST {{baseUrl}}/api/rag/documents
-Content-Type: application/json
-X-Tenant-Id: acme-corp
-X-User-Id: cfo-1
-X-User-Roles: finance,admin
-
-{
-  "documentId": "finance-refund-policy",
-  "title": "Enterprise Refund Policy 2026",
-  "source": "docs/finance/refunds.md",
-  "allowedRoles": ["finance", "admin"],
-  "tags": ["finance", "refunds"],
-  "content": "# Refund Approval Thresholds\n\nInvoice refunds under $5,000 require finance manager approval within 2 business days. Code: INV-4421."
-}
-
-### Day 2 RAG - Hybrid search (acme-corp, finance role sees Finance doc)
+### Day 3 RAG - Hybrid search with sourcePrefix filter
 POST {{baseUrl}}/api/rag/search
 Content-Type: application/json
 X-Tenant-Id: acme-corp
@@ -81,10 +77,11 @@ X-User-Roles: finance
 
 {
   "query": "INV-4421 refund approval threshold",
+  "sourcePrefix": "docs/finance/",
   "topK": 5
 }
 
-### Day 2 RAG - Grounded query (acme-corp, user role CANNOT see finance-only doc)
+### Day 3 RAG - Grounded query (acme-corp, user role CANNOT see finance-only doc)
 POST {{baseUrl}}/api/rag/query
 Content-Type: application/json
 X-Tenant-Id: acme-corp
@@ -95,8 +92,8 @@ X-User-Roles: user
   "question": "What is the refund approval threshold for INV-4421?"
 }
 
-### Day 2 RAG - Grounded query (acme-corp, finance role gets cited answer)
-POST {{baseUrl}}/api/rag/query
+### Day 3 RAG - Streaming grounded query with SSE metadata, deltas & verified citations
+POST {{baseUrl}}/api/rag/query/stream
 Content-Type: application/json
 X-Tenant-Id: acme-corp
 X-User-Id: analyst-1
@@ -106,13 +103,19 @@ X-User-Roles: finance
   "question": "What is the refund approval threshold for INV-4421?"
 }
 
-### Day 2 RAG - Cross-tenant isolation check (beta-inc admin sees 0 acme-corp docs)
+### Day 3 RAG - RBAC delete protection (expects 403 Forbidden for user role)
+DELETE {{baseUrl}}/api/rag/documents/finance-refund-policy
+X-Tenant-Id: acme-corp
+X-User-Id: support-1
+X-User-Roles: user
+
+### Day 3 RAG - Cross-tenant isolation check (beta-inc admin sees 0 acme-corp docs)
 GET {{baseUrl}}/api/rag/documents
 X-Tenant-Id: beta-inc
 X-User-Id: beta-admin
 X-User-Roles: admin
 
-### Day 2 RAG - Delete document (only deletes within active tenant)
+### Day 3 RAG - Authorized delete (only deletes within active tenant)
 DELETE {{baseUrl}}/api/rag/documents/runbook-quota
 X-Tenant-Id: acme-corp
 X-User-Id: admin-1

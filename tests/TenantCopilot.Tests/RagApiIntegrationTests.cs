@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using Microsoft.AspNetCore.Mvc.Testing;
 using TenantCopilot.Core.Models;
 using TenantCopilot.Core.Services;
@@ -115,6 +117,85 @@ public sealed class RagApiIntegrationTests : IClassFixture<WebApplicationFactory
             var docs = await (await _client.SendAsync(afterDeleteList)).Content.ReadFromJsonAsync<List<DocumentSummary>>();
             Assert.NotNull(docs);
             Assert.Empty(docs);
+        }
+    }
+
+    [Fact]
+    public async Task UploadBatchForbiddenDeleteAndStreamingRag_WorkEndToEnd()
+    {
+        var tenantId = $"day3-{Guid.NewGuid():N}";
+
+        // 1. Multipart .md upload with finance RBAC restriction
+        using (var form = new MultipartFormDataContent())
+        {
+            var fileContent = new ByteArrayContent(Encoding.UTF8.GetBytes("# Policy\nRefunds under $5,000 for INV-7777 need finance approval."));
+            fileContent.Headers.ContentType = MediaTypeHeaderValue.Parse("text/markdown");
+            form.Add(fileContent, "file", "refund-policy.md");
+            form.Add(new StringContent("finance-upload"), "documentId");
+            form.Add(new StringContent("finance,admin"), "allowedRoles");
+            form.Add(new StringContent("finance,policy"), "tags");
+
+            using var uploadReq = new HttpRequestMessage(HttpMethod.Post, "/api/rag/documents/upload") { Content = form };
+            uploadReq.Headers.Add("X-Tenant-Id", tenantId);
+            uploadReq.Headers.Add("X-User-Id", "cfo-1");
+            uploadReq.Headers.Add("X-User-Roles", "finance,admin");
+
+            var uploadResp = await _client.SendAsync(uploadReq);
+            Assert.Equal(HttpStatusCode.OK, uploadResp.StatusCode);
+            var uploaded = await uploadResp.Content.ReadFromJsonAsync<IngestDocumentResponse>();
+            Assert.NotNull(uploaded);
+            Assert.Equal("finance-upload", uploaded.DocumentId);
+            Assert.False(uploaded.Skipped);
+        }
+
+        // 2. Batch ingest: one duplicate (skipped), one new doc
+        using (var batchReq = CreateRequest(HttpMethod.Post, "/api/rag/documents/batch", tenantId, "finance,admin",
+                   new BatchIngestRequest(
+                   [
+                       new IngestDocumentRequest(
+                           Title: "refund-policy",
+                           Content: "# Policy\nRefunds under $5,000 for INV-7777 need finance approval.",
+                           DocumentId: "finance-upload",
+                           AllowedRoles: ["finance", "admin"],
+                           Source: "refund-policy.md",
+                           Tags: ["finance", "policy"]),
+                       new IngestDocumentRequest(
+                           Title: "Quota Runbook",
+                           Content: "ERR_QUOTA_429 happens when burst quota is exceeded.",
+                           DocumentId: "quota-doc",
+                           AllowedRoles: ["*"],
+                           Source: "docs/runbooks/quota.md")
+                   ])))
+        {
+            var batchResp = await _client.SendAsync(batchReq);
+            Assert.Equal(HttpStatusCode.OK, batchResp.StatusCode);
+            var batch = await batchResp.Content.ReadFromJsonAsync<BatchIngestResponse>();
+            Assert.NotNull(batch);
+            Assert.Equal(1, batch.SkippedCount);
+            Assert.Equal(1, batch.IndexedCount);
+            Assert.Equal(0, batch.FailedCount);
+        }
+
+        // 3. Unauthorized role receives 403 Forbidden on delete
+        using (var forbiddenDelete = CreateRequest(HttpMethod.Delete, "/api/rag/documents/finance-upload", tenantId, "user"))
+        {
+            var resp = await _client.SendAsync(forbiddenDelete);
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        }
+
+        // 4. Streaming grounded RAG emits metadata, deltas with [1], and done events
+        using (var streamReq = CreateRequest(HttpMethod.Post, "/api/rag/query/stream", tenantId, "finance",
+                   new RagQueryRequest("INV-7777 refund approval")))
+        {
+            var resp = await _client.SendAsync(streamReq);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal("text/event-stream", resp.Content.Headers.ContentType?.MediaType);
+
+            var body = await resp.Content.ReadAsStringAsync();
+            Assert.Contains("event: metadata", body);
+            Assert.Contains("data: {\"delta\":", body);
+            Assert.Contains("[1]", body);
+            Assert.Contains("event: done", body);
         }
     }
 

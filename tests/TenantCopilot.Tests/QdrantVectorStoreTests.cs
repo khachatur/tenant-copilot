@@ -195,6 +195,132 @@ public sealed class QdrantVectorStoreTests
         Assert.Empty(handler.Requests);
     }
 
+    [Fact]
+    public async Task GetDocumentAccessInfo_ScrollsByTenantAndDocumentId_AndReadsFingerprint()
+    {
+        var handler = new RecordingHttpHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/points/scroll", StringComparison.Ordinal))
+            {
+                return JsonResponse("""
+                    {
+                      "result": {
+                        "points": [
+                          {
+                            "id": "11111111-1111-1111-1111-111111111111",
+                            "payload": {
+                              "tenant_id": "acme",
+                              "document_id": "refund-doc",
+                              "title": "Refund Policy",
+                              "chunk_index": 0,
+                              "total_chunks": 2,
+                              "content": "Chunk 0",
+                              "allowed_roles": ["finance", "admin"],
+                              "tags": ["finance"],
+                              "document_fingerprint": "fp-abc123"
+                            }
+                          },
+                          {
+                            "id": "22222222-2222-2222-2222-222222222222",
+                            "payload": {
+                              "tenant_id": "acme",
+                              "document_id": "refund-doc",
+                              "title": "Refund Policy",
+                              "chunk_index": 1,
+                              "total_chunks": 2,
+                              "content": "Chunk 1",
+                              "allowed_roles": ["finance", "admin"],
+                              "tags": ["finance"],
+                              "document_fingerprint": "fp-abc123"
+                            }
+                          }
+                        ]
+                      }
+                    }
+                    """);
+            }
+
+            return JsonResponse("""{"result": true}""");
+        });
+
+        using var httpClient = new HttpClient(handler);
+        using var store = new QdrantVectorStore("http://localhost:6333", "tc_chunks", 256, null, NullLogger<QdrantVectorStore>.Instance, httpClient);
+
+        var info = await store.GetDocumentAccessInfoAsync("acme", "refund-doc");
+
+        Assert.NotNull(info);
+        Assert.Equal("refund-doc", info.DocumentId);
+        Assert.Equal("fp-abc123", info.DocumentFingerprint);
+        Assert.Equal(2, info.ChunkCount);
+        Assert.Equal(["finance", "admin"], info.AllowedRoles);
+
+        var scrollReq = handler.Requests.Single(r => r.Path == "/collections/tc_chunks/points/scroll");
+        using var doc = JsonDocument.Parse(scrollReq.Body);
+        var must = doc.RootElement.GetProperty("filter").GetProperty("must").EnumerateArray().ToList();
+        Assert.Contains(must, el => el.GetProperty("key").GetString() == "tenant_id" && el.GetProperty("match").GetProperty("value").GetString() == "acme");
+        Assert.Contains(must, el => el.GetProperty("key").GetString() == "document_id" && el.GetProperty("match").GetProperty("value").GetString() == "refund-doc");
+    }
+
+    [Fact]
+    public async Task SearchDense_FiltersResultsBySourcePrefix()
+    {
+        var handler = new RecordingHttpHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/points/search", StringComparison.Ordinal))
+            {
+                return JsonResponse("""
+                    {
+                      "result": [
+                        {
+                          "id": "11111111-1111-1111-1111-111111111111",
+                          "score": 0.95,
+                          "payload": {
+                            "tenant_id": "acme",
+                            "document_id": "support-doc",
+                            "title": "Support FAQ",
+                            "source": "docs/support/refunds.md",
+                            "chunk_index": 0,
+                            "total_chunks": 1,
+                            "content": "Support refund FAQ.",
+                            "allowed_roles": ["*"],
+                            "tags": []
+                          }
+                        },
+                        {
+                          "id": "22222222-2222-2222-2222-222222222222",
+                          "score": 0.89,
+                          "payload": {
+                            "tenant_id": "acme",
+                            "document_id": "finance-doc",
+                            "title": "Finance Policy",
+                            "source": "docs/finance/refunds.md",
+                            "chunk_index": 0,
+                            "total_chunks": 1,
+                            "content": "Finance refund policy.",
+                            "allowed_roles": ["finance"],
+                            "tags": []
+                          }
+                        }
+                      ]
+                    }
+                    """);
+            }
+
+            return JsonResponse("""{"result": true}""");
+        });
+
+        using var httpClient = new HttpClient(handler);
+        using var store = new QdrantVectorStore("http://localhost:6333", "tc_chunks", 256, null, NullLogger<QdrantVectorStore>.Instance, httpClient);
+
+        var hits = await store.SearchDenseAsync(
+            new float[256],
+            new RetrievalFilter("acme", ["finance"], SourcePrefix: "docs/finance/"),
+            topK: 5);
+
+        Assert.Single(hits);
+        Assert.Equal("finance-doc", hits[0].Chunk.DocumentId);
+    }
+
     private static DocumentChunkRecord CreateChunk(string tenantId, string docId, IReadOnlyList<string> roles, string content) => new(
         PointId: MarkdownAwareTextChunker.CreateDeterministicPointId(tenantId, docId, 0),
         TenantId: tenantId,

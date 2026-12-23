@@ -57,7 +57,9 @@ public sealed partial class DemoChatClient : IChatClient
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var userText = ExtractLastUserMessage(messages);
-        var replyText = BuildChatText(userText);
+        var replyText = userText.Contains("<retrieved_context>", StringComparison.OrdinalIgnoreCase)
+            ? BuildRagAnswer(userText)
+            : BuildChatText(userText);
         var inputTokens = EstimateTokens(string.Join(' ', messages.Select(m => m.Text)));
         var outputTokens = EstimateTokens(replyText);
 
