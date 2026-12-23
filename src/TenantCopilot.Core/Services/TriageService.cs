@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -15,8 +17,10 @@ namespace TenantCopilot.Core.Services;
 /// 1) The LLM performs probabilistic classification into a strongly-typed JSON schema.
 /// 2) Deterministic C# guardrails validate, clamp, and enforce escalation rules AFTER generation.
 /// </summary>
-public sealed class TriageService
+public sealed partial class TriageService
 {
+    private const decimal HighValueRefundThreshold = 500m;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = true
@@ -106,7 +110,7 @@ public sealed class TriageService
             ? measured
             : Math.Round(sw.Elapsed.TotalMilliseconds, 2);
 
-        var guarded = ApplyDeterministicGuardrails(parsed, _options.Value.LowConfidenceThreshold);
+        var guarded = ApplyDeterministicGuardrails(parsed, message, _options.Value.LowConfidenceThreshold);
 
         return new TriageResponse(
             Result: guarded,
@@ -137,7 +141,10 @@ public sealed class TriageService
         }
     }
 
-    private static TicketTriageResult ApplyDeterministicGuardrails(TicketTriageResult raw, double confidenceThreshold)
+    private static TicketTriageResult ApplyDeterministicGuardrails(
+        TicketTriageResult raw,
+        string originalMessage,
+        double confidenceThreshold)
     {
         var category = NormalizeEnumValue(raw.Category, AllowedCategories, "General");
         var priority = NormalizeEnumValue(raw.Priority, AllowedPriorities, "Medium");
@@ -164,6 +171,16 @@ public sealed class TriageService
         if (category.Equals("Security", StringComparison.OrdinalIgnoreCase))
         {
             reasons.Add("Security category tickets always require human review.");
+        }
+
+        if (GdprRegex().IsMatch(originalMessage))
+        {
+            reasons.Add("GDPR/compliance request always requires human review.");
+        }
+
+        if (IsHighValueRefund(originalMessage, HighValueRefundThreshold))
+        {
+            reasons.Add($"High-value refund request (>= ${HighValueRefundThreshold:0}) always requires human review.");
         }
 
         var needsHumanReview = raw.NeedsHumanReview || reasons.Count > 0;
@@ -229,6 +246,41 @@ public sealed class TriageService
 
         return trimmed.Trim();
     }
+
+    private static bool IsHighValueRefund(string message, decimal threshold)
+    {
+        if (!RefundKeywordRegex().IsMatch(message))
+        {
+            return false;
+        }
+
+        foreach (Match match in CurrencyAmountRegex().Matches(message))
+        {
+            var rawAmount = match.Groups["amount"].Value;
+            if (decimal.TryParse(
+                    rawAmount,
+                    NumberStyles.AllowThousands | NumberStyles.AllowDecimalPoint,
+                    CultureInfo.InvariantCulture,
+                    out var parsedAmount)
+                && parsedAmount >= threshold)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex(@"\bGDPR\b", RegexOptions.IgnoreCase)]
+    private static partial Regex GdprRegex();
+
+    [GeneratedRegex(@"\brefund(?:s|ed|ing)?\b", RegexOptions.IgnoreCase)]
+    private static partial Regex RefundKeywordRegex();
+
+    [GeneratedRegex(
+        @"(?:\$|€|£|\b(?:USD|EUR|GBP))\s*(?<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)|(?<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*(?:\$|€|£|(?:USD|EUR|GBP|dollars?|euros?)\b)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex CurrencyAmountRegex();
 
     private static bool IsFallback(AdditionalPropertiesDictionary? props) =>
         props is not null &&

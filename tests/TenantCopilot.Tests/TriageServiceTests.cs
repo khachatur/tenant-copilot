@@ -123,4 +123,84 @@ public sealed class TriageServiceTests
         Assert.Contains("<user_input>", userMsg.Text);
         Assert.Contains("</user_input>", userMsg.Text);
     }
+
+    [Fact]
+    public async Task GdprMention_ForcesHumanReviewEvenWithHighConfidence()
+    {
+        const string json = """
+            {
+              "category": "Account",
+              "priority": "Low",
+              "summary": "Customer requested account data removal.",
+              "suggestedActions": ["Process account request"],
+              "confidence": 0.96,
+              "needsHumanReview": false
+            }
+            """;
+
+        var service = new TriageService(
+            FakeChatClient.Returning(json),
+            DefaultOptions(),
+            NullLogger<TriageService>.Instance);
+
+        var response = await service.TriageAsync("Please process our GDPR data deletion request.");
+
+        Assert.True(response.Result.NeedsHumanReview);
+        Assert.Contains("GDPR", response.Result.EscalationReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Please issue a refund of $500")]
+    [InlineData("We need a $1,250.50 refund for invoice 99")]
+    [InlineData("Requesting a 600 EUR refund")]
+    public async Task HighValueRefund_ForcesHumanReview(string message)
+    {
+        const string json = """
+            {
+              "category": "Billing",
+              "priority": "Medium",
+              "summary": "Customer requested a refund.",
+              "suggestedActions": ["Review invoice"],
+              "confidence": 0.94,
+              "needsHumanReview": false
+            }
+            """;
+
+        var service = new TriageService(
+            FakeChatClient.Returning(json),
+            DefaultOptions(),
+            NullLogger<TriageService>.Instance);
+
+        var response = await service.TriageAsync(message);
+
+        Assert.True(response.Result.NeedsHumanReview);
+        Assert.Contains("refund", response.Result.EscalationReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Please refund $49.99")]
+    [InlineData("Requesting a $499.99 refund")]
+    public async Task SmallRefundBelowThreshold_DoesNotForceHumanReview(string message)
+    {
+        const string json = """
+            {
+              "category": "Billing",
+              "priority": "Medium",
+              "summary": "Customer requested a small refund.",
+              "suggestedActions": ["Process standard refund"],
+              "confidence": 0.94,
+              "needsHumanReview": false
+            }
+            """;
+
+        var service = new TriageService(
+            FakeChatClient.Returning(json),
+            DefaultOptions(),
+            NullLogger<TriageService>.Instance);
+
+        var response = await service.TriageAsync(message);
+
+        Assert.False(response.Result.NeedsHumanReview);
+        Assert.Null(response.Result.EscalationReason);
+    }
 }
