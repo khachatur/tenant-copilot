@@ -184,4 +184,3 @@ Set via `dotnet user-secrets` in `src/TenantCopilot.Api` or `appsettings.Local.j
 - [x] **Day 4:** Agents, Tool Calling, deterministic policy validation & Human-in-the-Loop approvals
 - [x] **Day 5:** Standalone C# MCP Server (`ModelContextProtocol` 2.5.0 SDK — tools, resources, prompts over `stdio`)
 - [x] **Day 6:** Automated xUnit AI Eval suite (`golden-dataset.json`), prompt-injection guardrails, OpenTelemetry + Aspire Dashboard & portfolio README
-- [ ] **Day 7:** Senior `.NET AI` System Design & Mock Interview
