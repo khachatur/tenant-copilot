@@ -6,6 +6,8 @@
 [![MCP](https://img.shields.io/badge/MCP%20C%23%20SDK-2.5.0-000000)](https://modelcontextprotocol.io/)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Aspire%20Dashboard-F5A800)](https://opentelemetry.io/)
 
+![TenantCopilot Multi-Tenant B2B AI SaaS Architecture](assets/tenant-copilot-og.png)
+
 A **production-ready `.NET 10` multi-tenant B2B AI SaaS starter** engineered with clean abstractions, strict security boundaries, automated evaluations, and full observability.
 
 Every workflow demonstrates the core production principle: **probabilistic LLM reasoning wrapped inside deterministic C# contracts, tenant/RBAC security boundaries, Human-in-the-Loop (HITL) controls, automated evals, and full OpenTelemetry observability**.
